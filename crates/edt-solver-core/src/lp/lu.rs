@@ -69,10 +69,10 @@ pub(super) struct LuPerm {
 #[derive(Debug, Clone)]
 pub(super) struct LowerFactor {
     pub(super) col_starts: Vec<usize>,
-    pub(super) col_rows: Vec<usize>,
+    pub(super) col_rows: Vec<u32>,
     pub(super) col_vals: Vec<f64>,
     pub(super) row_starts: Vec<usize>,
-    pub(super) row_cols: Vec<usize>,
+    pub(super) row_cols: Vec<u32>,
     pub(super) row_vals: Vec<f64>,
 }
 
@@ -119,7 +119,7 @@ impl ActiveLists {
 pub(super) struct FtEtas {
     pub(super) rows: Vec<usize>,
     pub(super) starts: Vec<usize>,
-    pub(super) cols: Vec<usize>,
+    pub(super) cols: Vec<u32>,
     pub(super) vals: Vec<f64>,
     pub(super) sigs: Vec<u128>,
     pub(super) update_count: usize,
@@ -712,7 +712,10 @@ impl BasisFactor {
         self.core.l.col_rows.clear();
         self.core.l.col_rows.reserve(ws.raw.l_rows.len());
         for &orig_r in &ws.raw.l_rows {
-            self.core.l.col_rows.push(self.core.perm.row_inv[orig_r]);
+            self.core
+                .l
+                .col_rows
+                .push(self.core.perm.row_inv[orig_r] as u32);
         }
         self.core.l.col_vals.clear();
         self.core.l.col_vals.extend_from_slice(&ws.raw.l_vals);
@@ -952,7 +955,7 @@ impl BasisFactor {
             let mut sig = 0u128;
             for &(j, val) in &self.scratch.ft_row_eta.entries {
                 sig |= 1u128 << (j & 127);
-                self.core.etas.cols.push(j);
+                self.core.etas.cols.push(j as u32);
                 self.core.etas.vals.push(val);
             }
             self.core.etas.sigs.push(sig);
@@ -1005,16 +1008,16 @@ fn push_row_bucket(row_buckets: &mut Vec<Vec<usize>>, deg: usize, r: usize) {
 
 fn transpose_sparse_into(
     dim: usize,
-    src: (&[usize], &[usize], &[f64]),
+    src: (&[usize], &[u32], &[f64]),
     scratch: (&mut Vec<usize>, &mut Vec<usize>),
-    dst: (&mut Vec<usize>, &mut Vec<usize>, &mut Vec<f64>),
+    dst: (&mut Vec<usize>, &mut Vec<u32>, &mut Vec<f64>),
 ) {
     let ((starts, indices, vals), (counts, cursor), (out_starts, out_indices, out_vals)) =
         (src, scratch, dst);
     counts.clear();
     counts.resize(dim, 0);
     for &idx in indices {
-        counts[idx] += 1;
+        counts[idx as usize] += 1;
     }
     out_starts.clear();
     out_starts.resize(dim + 1, 0);
@@ -1026,10 +1029,11 @@ fn transpose_sparse_into(
     cursor.clear();
     cursor.extend_from_slice(&out_starts[..dim]);
     for major in 0..dim {
+        let major_u32 = major as u32;
         for pos in starts[major]..starts[major + 1] {
-            let minor = indices[pos];
+            let minor = indices[pos] as usize;
             let d = cursor[minor];
-            out_indices[d] = major;
+            out_indices[d] = major_u32;
             out_vals[d] = vals[pos];
             cursor[minor] += 1;
         }
@@ -2034,6 +2038,99 @@ mod tests {
                 for i in 0..dim {
                     assert!((rhs1[i] - rhs2[i]).abs() < 1e-11);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_simd_ftran_btran_and_u32_factors_match_exact_and_repeat() {
+        let dim = 403;
+        let mut cols = build_synthetic_basis(dim, 4, 3, 0x51A0_2B42);
+        let (mut lu_a, mut lu_b) = (BasisFactor::new(dim), BasisFactor::new(dim));
+        lu_a.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::DenseOnly);
+        lu_b.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::DenseOnly);
+        assert_eq!(
+            lu_a.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+        assert_eq!(
+            lu_b.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
+                .singular_cols,
+            [] as [usize; 0]
+        );
+
+        for step in 0..8 {
+            let p = (step * 47 + 13) % dim;
+            let enter = vec![
+                (p, 2.5),
+                ((p + 19) % dim, -0.625),
+                ((p + 101) % dim, 0.375),
+                ((p + 211) % dim, -0.25),
+            ];
+            let (mut rho_a, mut rho_b) = (SparseVec::default(), SparseVec::default());
+            lu_a.btran_unit(p, &mut rho_a);
+            lu_b.btran_unit(p, &mut rho_b);
+            assert_eq!(rho_a.indices, rho_b.indices);
+            assert_eq!(
+                rho_a.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                rho_b.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
+
+            let (mut alpha_a, mut alpha_b) = (SparseVec::default(), SparseVec::default());
+            let (mut tau_a, mut tau_b) = (Vec::new(), Vec::new());
+            let nnz_a = lu_a.ftran_col_and_tau_dense_save_spike(
+                &enter,
+                &rho_a.indices,
+                &rho_a.values,
+                &mut alpha_a,
+                &mut tau_a,
+            );
+            let nnz_b = lu_b.ftran_col_and_tau_dense_save_spike(
+                &enter,
+                &rho_b.indices,
+                &rho_b.values,
+                &mut alpha_b,
+                &mut tau_b,
+            );
+            assert_eq!(nnz_a, nnz_b);
+            assert_eq!(alpha_a.indices, alpha_b.indices);
+            assert_eq!(
+                alpha_a
+                    .values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                alpha_b
+                    .values
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>()
+            );
+
+            let mut x_dense = vec![0.0; dim];
+            for (&i, &v) in alpha_a.indices.iter().zip(&alpha_a.values) {
+                x_dense[i] = v;
+            }
+            let bx = mat_vec(&cols, &x_dense);
+            let mut rhs = vec![0.0; dim];
+            for &(r, v) in &enter {
+                rhs[r] += v;
+            }
+            let max_err = bx
+                .iter()
+                .zip(&rhs)
+                .fold(0.0_f64, |acc, (&a, &b)| acc.max((a - b).abs()));
+            assert!(
+                max_err < 1e-10,
+                "step {step} joint FTRAN residual {max_err}"
+            );
+
+            let piv = x_dense[p];
+            if piv.abs() > 1e-6 {
+                assert!(lu_a.update_forrest_tomlin(p, piv));
+                assert!(lu_b.update_forrest_tomlin(p, piv));
+                cols[p] = enter;
             }
         }
     }

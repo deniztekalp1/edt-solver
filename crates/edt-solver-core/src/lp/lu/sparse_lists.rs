@@ -101,7 +101,7 @@ impl SparseLists {
 
     #[inline]
     #[must_use]
-    pub(in crate::lp::lu) fn is_list_empty(&self, k: usize) -> bool {
+    pub(in crate::lp) fn is_list_empty(&self, k: usize) -> bool {
         self.lens[k] == 0
     }
 

@@ -111,17 +111,27 @@ impl BasisFactor {
             .active
             .l_cols
             .partition_point(|&k| (k as usize) < min_k);
+        let track_sig = !self.core.etas.rows.is_empty();
         for &k_u32 in &self.core.active.l_cols[start_idx..] {
             let k = k_u32 as usize;
             let wk = self.scratch.work[k];
             if wk == 0.0 {
                 continue;
             }
-            active_sig |= 1u128 << (k & 127);
-            for idx in self.core.l.col_starts[k]..self.core.l.col_starts[k + 1] {
-                let r = self.core.l.col_rows[idx];
-                self.scratch.work[r] -= self.core.l.col_vals[idx] * wk;
-                active_sig |= 1u128 << (r & 127);
+            let (st, en) = (self.core.l.col_starts[k], self.core.l.col_starts[k + 1]);
+            let rows = &self.core.l.col_rows[st..en];
+            let vals = &self.core.l.col_vals[st..en];
+            if track_sig && active_sig != u128::MAX {
+                active_sig |= 1u128 << (k & 127);
+                for (&r_u32, &lv) in rows.iter().zip(vals.iter()) {
+                    let r = r_u32 as usize;
+                    self.scratch.work[r] -= lv * wk;
+                    active_sig |= 1u128 << (r & 127);
+                }
+            } else {
+                for (&r_u32, &lv) in rows.iter().zip(vals.iter()) {
+                    self.scratch.work[r_u32 as usize] -= lv * wk;
+                }
             }
         }
         active_sig
@@ -169,9 +179,11 @@ impl BasisFactor {
         if wk != 0.0 {
             let zk = wk / self.core.u.diag[cur];
             self.scratch.work[cur] = zk;
-            let (cols, vals) = self.core.u.rows.slices(cur);
-            for (&c, &val) in cols.iter().zip(vals.iter()) {
-                self.scratch.work[c as usize] -= val * zk;
+            if !self.core.u.rows.is_list_empty(cur) {
+                let (cols, vals) = self.core.u.rows.slices(cur);
+                for (&c, &val) in cols.iter().zip(vals.iter()) {
+                    self.scratch.work[c as usize] -= val * zk;
+                }
             }
         }
     }
@@ -185,8 +197,14 @@ impl BasisFactor {
         let moved_stamp = self.adaptive.core.u_moved_stamp;
         for idx in (0..self.core.active.u_cols.len()).rev() {
             let cur = self.core.active.u_cols[idx] as usize;
-            if self.adaptive.core.u_moved_mark[cur] != moved_stamp {
-                self.apply_u_col_dense(cur);
+            let wk = self.scratch.work[cur];
+            if wk != 0.0 && self.adaptive.core.u_moved_mark[cur] != moved_stamp {
+                let zk = wk / self.core.u.diag[cur];
+                self.scratch.work[cur] = zk;
+                let (rows, vals) = self.core.u.cols.slices(cur);
+                for (&r, &val) in rows.iter().zip(vals.iter()) {
+                    self.scratch.work[r as usize] -= val * zk;
+                }
             }
         }
         for &cur_u32 in &self.core.active.u_div_cols {
@@ -203,7 +221,9 @@ impl BasisFactor {
         if self.core.etas.update_count > 0 {
             let moved_stamp = self.adaptive.core.u_moved_stamp;
             for cur in 0..self.core.dim {
-                if self.adaptive.core.u_moved_mark[cur] != moved_stamp {
+                if self.scratch.work[cur] != 0.0
+                    && self.adaptive.core.u_moved_mark[cur] != moved_stamp
+                {
                     self.apply_ut_row_dense(cur);
                 }
             }
@@ -274,17 +294,41 @@ impl BasisFactor {
         self.solve_u_joint_backward();
 
         let mut tau_nnz = 0usize;
-        for k in 0..m {
-            let (v1, v2) = (self.scratch.work[k], self.scratch.work2[k]);
+        let mut k = 0usize;
+        while k + 8 <= m {
+            let any1 = self.scratch.work[k..k + 8].iter().any(|&v| v != 0.0);
+            let any2 = self.scratch.work2[k..k + 8].iter().any(|&v| v != 0.0);
+            if any1 || any2 {
+                for cur in k..k + 8 {
+                    let (v1, v2) = (self.scratch.work[cur], self.scratch.work2[cur]);
+                    if v1 != 0.0 {
+                        self.scratch.work[cur] = 0.0;
+                        if v1.abs() > DROP_TOL {
+                            alpha_out.push(self.core.perm.col_perm[cur], v1);
+                            tau_at_alpha.push(if v2.abs() > DROP_TOL { v2 } else { 0.0 });
+                        }
+                    }
+                    if v2 != 0.0 {
+                        self.scratch.work2[cur] = 0.0;
+                        if v2.abs() > DROP_TOL {
+                            tau_nnz += 1;
+                        }
+                    }
+                }
+            }
+            k += 8;
+        }
+        for cur in k..m {
+            let (v1, v2) = (self.scratch.work[cur], self.scratch.work2[cur]);
             if v1 != 0.0 {
-                self.scratch.work[k] = 0.0;
+                self.scratch.work[cur] = 0.0;
                 if v1.abs() > DROP_TOL {
-                    alpha_out.push(self.core.perm.col_perm[k], v1);
+                    alpha_out.push(self.core.perm.col_perm[cur], v1);
                     tau_at_alpha.push(if v2.abs() > DROP_TOL { v2 } else { 0.0 });
                 }
             }
             if v2 != 0.0 {
-                self.scratch.work2[k] = 0.0;
+                self.scratch.work2[cur] = 0.0;
                 if v2.abs() > DROP_TOL {
                     tau_nnz += 1;
                 }
@@ -302,23 +346,39 @@ impl BasisFactor {
             .active
             .l_cols
             .partition_point(|&k| (k as usize) < min_k);
+        let track_sig = !self.core.etas.rows.is_empty();
         for &k_u32 in &self.core.active.l_cols[l_start..] {
             let k = k_u32 as usize;
             let (w1, w2) = (self.scratch.work[k], self.scratch.work2[k]);
             if w1 == 0.0 && w2 == 0.0 {
                 continue;
             }
-            sig_any |= 1u128 << (k & 127);
             let (st, en) = (self.core.l.col_starts[k], self.core.l.col_starts[k + 1]);
-            for idx in st..en {
-                let (r, lv) = (self.core.l.col_rows[idx], self.core.l.col_vals[idx]);
-                if w1 != 0.0 {
+            let rows = &self.core.l.col_rows[st..en];
+            let vals = &self.core.l.col_vals[st..en];
+            let need_sig = track_sig && sig_any != u128::MAX;
+            if need_sig {
+                sig_any |= 1u128 << (k & 127);
+            }
+            if w1 != 0.0 && w2 != 0.0 {
+                for (&r_u32, &lv) in rows.iter().zip(vals.iter()) {
+                    let r = r_u32 as usize;
                     self.scratch.work[r] -= lv * w1;
-                }
-                if w2 != 0.0 {
                     self.scratch.work2[r] -= lv * w2;
                 }
-                sig_any |= 1u128 << (r & 127);
+            } else if w1 != 0.0 {
+                for (&r_u32, &lv) in rows.iter().zip(vals.iter()) {
+                    self.scratch.work[r_u32 as usize] -= lv * w1;
+                }
+            } else {
+                for (&r_u32, &lv) in rows.iter().zip(vals.iter()) {
+                    self.scratch.work2[r_u32 as usize] -= lv * w2;
+                }
+            }
+            if need_sig {
+                for &r_u32 in rows {
+                    sig_any |= 1u128 << (r_u32 & 127);
+                }
             }
         }
         for s in 0..self.core.etas.rows.len() {
@@ -327,7 +387,7 @@ impl BasisFactor {
             }
             let (mut d1, mut d2) = (0.0_f64, 0.0_f64);
             for pos in self.core.etas.starts[s]..self.core.etas.starts[s + 1] {
-                let (c, ev) = (self.core.etas.cols[pos], self.core.etas.vals[pos]);
+                let (c, ev) = (self.core.etas.cols[pos] as usize, self.core.etas.vals[pos]);
                 d1 += ev * self.scratch.work[c];
                 d2 += ev * self.scratch.work2[c];
             }
@@ -381,19 +441,82 @@ impl BasisFactor {
         let moved_stamp = self.adaptive.core.u_moved_stamp;
         for idx in (0..self.core.active.u_cols.len()).rev() {
             let cur = self.core.active.u_cols[idx] as usize;
-            if self.adaptive.core.u_moved_mark[cur] != moved_stamp {
+            if (self.scratch.work[cur] != 0.0 || self.scratch.work2[cur] != 0.0)
+                && self.adaptive.core.u_moved_mark[cur] != moved_stamp
+            {
                 self.apply_u_col_joint(cur);
             }
         }
         for &cur_u32 in &self.core.active.u_div_cols {
             let cur = cur_u32 as usize;
-            if self.adaptive.core.u_moved_mark[cur] != moved_stamp {
+            let (w1, w2) = (self.scratch.work[cur], self.scratch.work2[cur]);
+            if (w1 != 0.0 || w2 != 0.0) && self.adaptive.core.u_moved_mark[cur] != moved_stamp {
                 let d = self.core.u.diag[cur];
-                if self.scratch.work[cur] != 0.0 {
-                    self.scratch.work[cur] /= d;
+                if w1 != 0.0 {
+                    self.scratch.work[cur] = w1 / d;
                 }
-                if self.scratch.work2[cur] != 0.0 {
-                    self.scratch.work2[cur] /= d;
+                if w2 != 0.0 {
+                    self.scratch.work2[cur] = w2 / d;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn gather_clear_col_perm_dense(&mut self, len: usize, out: &mut SparseVec) {
+        let mut k = 0usize;
+        while k + 8 <= len {
+            if self.scratch.work[k..k + 8].iter().any(|&v| v != 0.0) {
+                for cur in k..k + 8 {
+                    let v = self.scratch.work[cur];
+                    if v != 0.0 {
+                        self.scratch.work[cur] = 0.0;
+                        if v.abs() > DROP_TOL {
+                            out.push(self.core.perm.col_perm[cur], v);
+                        }
+                    }
+                }
+            }
+            k += 8;
+        }
+        for cur in k..len {
+            let v = self.scratch.work[cur];
+            if v != 0.0 {
+                self.scratch.work[cur] = 0.0;
+                if v.abs() > DROP_TOL {
+                    out.push(self.core.perm.col_perm[cur], v);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(in crate::lp) fn gather_clear_row_perm_dense<const EXACT: bool>(
+        &mut self,
+        len: usize,
+        out: &mut SparseVec,
+    ) {
+        let mut k = 0usize;
+        while k + 8 <= len {
+            if self.scratch.work[k..k + 8].iter().any(|&v| v != 0.0) {
+                for cur in k..k + 8 {
+                    let v = self.scratch.work[cur];
+                    if v != 0.0 {
+                        self.scratch.work[cur] = 0.0;
+                        if EXACT || v.abs() > DROP_TOL {
+                            out.push(self.core.perm.row_perm[cur], v);
+                        }
+                    }
+                }
+            }
+            k += 8;
+        }
+        for cur in k..len {
+            let v = self.scratch.work[cur];
+            if v != 0.0 {
+                self.scratch.work[cur] = 0.0;
+                if EXACT || v.abs() > DROP_TOL {
+                    out.push(self.core.perm.row_perm[cur], v);
                 }
             }
         }
@@ -412,7 +535,9 @@ impl BasisFactor {
                 continue;
             }
             let dot: f64 = (self.core.etas.starts[s]..self.core.etas.starts[s + 1])
-                .map(|p| self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p]])
+                .map(|p| {
+                    self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p] as usize]
+                })
                 .sum();
             if dot != 0.0 {
                 let row_s = self.core.etas.rows[s];
@@ -424,15 +549,8 @@ impl BasisFactor {
             self.extract_last_spike_from_work();
         }
         self.solve_u_dense_backward_active();
-        for k in 0..self.core.dim {
-            let v = self.scratch.work[k];
-            if v != 0.0 {
-                self.scratch.work[k] = 0.0;
-                if v.abs() > DROP_TOL {
-                    out.push(self.core.perm.col_perm[k], v);
-                }
-            }
-        }
+        let dim = self.core.dim;
+        self.gather_clear_col_perm_dense(dim, out);
     }
 
     // -----------------------------------------------------------------------
@@ -494,7 +612,8 @@ impl BasisFactor {
             if wk != 0.0 {
                 active_sig |= 1u128 << (k & 127);
                 for idx in self.core.l.col_starts[k]..self.core.l.col_starts[k + 1] {
-                    self.scratch.work[self.core.l.col_rows[idx]] -= self.core.l.col_vals[idx] * wk;
+                    self.scratch.work[self.core.l.col_rows[idx] as usize] -=
+                        self.core.l.col_vals[idx] * wk;
                 }
             }
         }
@@ -515,7 +634,7 @@ impl BasisFactor {
             }
             let mut dot = 0.0_f64;
             for pos in self.core.etas.starts[s]..self.core.etas.starts[s + 1] {
-                let j = self.core.etas.cols[pos];
+                let j = self.core.etas.cols[pos] as usize;
                 if self.scratch.mark[j] == stamp_l {
                     dot += self.core.etas.vals[pos] * self.scratch.work[j];
                 }
@@ -576,15 +695,8 @@ impl BasisFactor {
         }
         if !u_sparse_ok {
             self.solve_u_dense_backward_active();
-            for k in 0..self.core.dim {
-                let v = self.scratch.work[k];
-                if v != 0.0 {
-                    self.scratch.work[k] = 0.0;
-                    if v.abs() > DROP_TOL {
-                        out.push(self.core.perm.col_perm[k], v);
-                    }
-                }
-            }
+            let dim = self.core.dim;
+            self.gather_clear_col_perm_dense(dim, out);
             return false;
         }
         for idx_pos in (0..self.scratch.order.len()).rev() {
@@ -682,7 +794,7 @@ impl BasisFactor {
                 continue;
             }
             for pos in self.core.etas.starts[s]..self.core.etas.starts[s + 1] {
-                let (j, val) = (self.core.etas.cols[pos], self.core.etas.vals[pos]);
+                let (j, val) = (self.core.etas.cols[pos] as usize, self.core.etas.vals[pos]);
                 if self.scratch.mark[j] == stamp_u {
                     self.scratch.work[j] -= val * wk;
                 } else {
@@ -727,20 +839,12 @@ impl BasisFactor {
                 let wk = self.scratch.work[k];
                 if wk != 0.0 {
                     for idx in self.core.l.row_starts[k]..self.core.l.row_starts[k + 1] {
-                        self.scratch.work[self.core.l.row_cols[idx]] -=
+                        self.scratch.work[self.core.l.row_cols[idx] as usize] -=
                             self.core.l.row_vals[idx] * wk;
                     }
                 }
             }
-            for k in 0..=max_k {
-                let v = self.scratch.work[k];
-                if v != 0.0 {
-                    self.scratch.work[k] = 0.0;
-                    if EXACT || v.abs() > DROP_TOL {
-                        out.push(self.core.perm.row_perm[k], v);
-                    }
-                }
-            }
+            self.gather_clear_row_perm_dense::<EXACT>(max_k + 1, out);
             return false;
         }
         for idx_pos in (0..self.scratch.order.len()).rev() {
@@ -748,7 +852,8 @@ impl BasisFactor {
             let wk = self.scratch.work[k];
             if wk != 0.0 {
                 for idx in self.core.l.row_starts[k]..self.core.l.row_starts[k + 1] {
-                    self.scratch.work[self.core.l.row_cols[idx]] -= self.core.l.row_vals[idx] * wk;
+                    self.scratch.work[self.core.l.row_cols[idx] as usize] -=
+                        self.core.l.row_vals[idx] * wk;
                 }
             }
         }
@@ -791,7 +896,7 @@ impl<'a> BoundedDfs<'a> {
         }
     }
 
-    fn reach_csr(&mut self, start_node: usize, starts: &[usize], targets: &[usize]) -> bool {
+    fn reach_csr(&mut self, start_node: usize, starts: &[usize], targets: &[u32]) -> bool {
         self.mark[start_node] = self.stamp;
         let s0 = starts[start_node];
         if s0 == starts[start_node + 1] {
@@ -803,7 +908,7 @@ impl<'a> BoundedDfs<'a> {
         while let Some((node, edge_pos)) = self.stack.last_mut() {
             let cur = *node;
             if *edge_pos < starts[cur + 1] {
-                let next = targets[*edge_pos];
+                let next = targets[*edge_pos] as usize;
                 *edge_pos += 1;
                 if self.mark[next] != self.stamp {
                     self.mark[next] = self.stamp;
@@ -875,7 +980,9 @@ impl BasisFactor {
         let _ = self.solve_l_dense_active(0, 0);
         for s in 0..self.core.etas.rows.len() {
             let dot: f64 = (self.core.etas.starts[s]..self.core.etas.starts[s + 1])
-                .map(|p| self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p]])
+                .map(|p| {
+                    self.core.etas.vals[p] * self.scratch.work[self.core.etas.cols[p] as usize]
+                })
                 .sum();
             self.scratch.work[self.core.etas.rows[s]] -= dot;
         }
@@ -933,7 +1040,8 @@ impl BasisFactor {
             let wk = self.scratch.work[self.core.etas.rows[s]];
             if wk != 0.0 {
                 for pos in self.core.etas.starts[s]..self.core.etas.starts[s + 1] {
-                    self.scratch.work[self.core.etas.cols[pos]] -= self.core.etas.vals[pos] * wk;
+                    self.scratch.work[self.core.etas.cols[pos] as usize] -=
+                        self.core.etas.vals[pos] * wk;
                 }
             }
         }
@@ -942,7 +1050,8 @@ impl BasisFactor {
             let wk = self.scratch.work[k];
             if wk != 0.0 {
                 for idx in self.core.l.row_starts[k]..self.core.l.row_starts[k + 1] {
-                    self.scratch.work[self.core.l.row_cols[idx]] -= self.core.l.row_vals[idx] * wk;
+                    self.scratch.work[self.core.l.row_cols[idx] as usize] -=
+                        self.core.l.row_vals[idx] * wk;
                 }
             }
         }
