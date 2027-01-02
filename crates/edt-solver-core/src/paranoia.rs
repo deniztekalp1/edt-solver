@@ -236,6 +236,44 @@ impl DebugSolution {
         }
     }
 
+    /// Asserts (under `--features paranoia`) that a linear constraint row is satisfied by `x*`.
+    ///
+    /// # Panics
+    /// Panics under `--features paranoia` if the row cuts off `x*`.
+    pub fn check_row(&self, row: &crate::problem::ConstraintRow, context: &str) {
+        #[cfg(feature = "paranoia")]
+        {
+            let act: f64 = row
+                .cols
+                .iter()
+                .zip(row.vals.iter())
+                .filter_map(|(&c, &a)| self.values.get(c.as_usize()).map(|&x| a * x))
+                .sum();
+            if row.lhs.is_finite() {
+                let scale = 1.0_f64.max(row.lhs.abs());
+                assert!(
+                    act + self.tol * scale >= row.lhs,
+                    "PARANOIA: {context} row '{}' violated LHS: act={act} < lhs={}",
+                    row.name,
+                    row.lhs
+                );
+            }
+            if row.rhs.is_finite() {
+                let scale = 1.0_f64.max(row.rhs.abs());
+                assert!(
+                    act - self.tol * scale <= row.rhs,
+                    "PARANOIA: {context} row '{}' violated RHS: act={act} > rhs={}",
+                    row.name,
+                    row.rhs
+                );
+            }
+        }
+        #[cfg(not(feature = "paranoia"))]
+        {
+            let _ = (row, context);
+        }
+    }
+
     /// Asserts (under `--features paranoia`) that a bound-disjunction clause
     /// `\/_i (x[c_i] >= b_i  if is_lower else  x[c_i] <= b_i)` is satisfied by `x*`.
     ///

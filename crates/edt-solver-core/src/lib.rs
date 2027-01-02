@@ -6,6 +6,7 @@ pub(crate) mod conflict_graph;
 mod conflict_graph_ops;
 pub mod cuts;
 pub mod index;
+pub(crate) mod indicator;
 pub mod lp;
 pub mod paranoia;
 pub mod presolve;
@@ -28,7 +29,7 @@ pub mod work;
 pub use budget::{Budget, Timer, clear_interrupt, is_interrupted, request_interrupt};
 pub use index::{ColIdx, CutId, NodeId, RowIdx};
 pub use paranoia::DebugSolution;
-pub use problem::{MipProblem, ObjSense, ProblemStats, RowSense, VarType};
+pub use problem::{IndicatorConstraint, MipProblem, ObjSense, ProblemStats, RowSense, VarType};
 pub use profiler::{ComponentProfile, ComponentProfiler, ProfileComponent, ProfileMark};
 pub use solve::{Solution, SolveConfig, SolveOutput, solve_mip, solve_mip_with_trace_sink};
 pub use stats::{
