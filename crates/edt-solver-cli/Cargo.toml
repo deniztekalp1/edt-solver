@@ -22,6 +22,7 @@ ctrlc.workspace = true
 edt-solver-core = { path = "../edt-solver-core" }
 edt-solver-mps = { path = "../edt-solver-mps" }
 edt-solver-verify = { path = "../edt-solver-verify" }
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

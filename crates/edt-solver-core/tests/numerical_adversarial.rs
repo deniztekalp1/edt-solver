@@ -116,6 +116,7 @@ fn search_cfg(threads: usize, mode: SearchMode) -> SearchConfig {
         toggles: SolverToggles::default(),
         lp_method: edt_solver_core::lp::LpMethod::Auto,
         initial_primal_cutoff: None,
+        ..SearchConfig::default()
     }
 }
 

@@ -243,6 +243,12 @@ impl CutRuntime {
     }
 }
 
+#[derive(Default)]
+struct SnapshotCaptureFlags {
+    lns_written: bool,
+    num_fail_written: bool,
+}
+
 struct TreeControlState {
     open_nodes: BinaryHeap<SearchNode>,
     nodes_processed: u64,
@@ -255,6 +261,7 @@ struct TreeControlState {
     lost_node_min_dual: Option<f64>,
     stop_reason: SolveStatus,
     last_log_nodes: u64,
+    capture_flags: SnapshotCaptureFlags,
 }
 
 #[derive(Default)]
@@ -517,6 +524,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 lost_node_min_dual: None,
                 stop_reason: SolveStatus::TimeLimit,
                 last_log_nodes: 0,
+                capture_flags: SnapshotCaptureFlags::default(),
             },
             exec: SearchExecution::new(num_workers, n),
             root_red,
@@ -775,6 +783,7 @@ mod tests {
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 initial_primal_cutoff: None,
+                ..SearchConfig::default()
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -876,6 +885,7 @@ mod tests {
                     toggles: SolverToggles::default(),
                     lp_method: crate::lp::LpMethod::Auto,
                     initial_primal_cutoff: None,
+                    ..SearchConfig::default()
                 };
                 let sp = SearchProblem {
                     orig: &prob,
@@ -923,6 +933,7 @@ mod tests {
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::Auto,
                 initial_primal_cutoff: None,
+                ..SearchConfig::default()
             };
             let sp = SearchProblem {
                 orig: &prob,
@@ -1018,6 +1029,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -1055,6 +1067,7 @@ mod tests {
             bound_changes: tree_state::BoundChain::empty(),
             basis: None,
             origin: None,
+            branch_origin: types::BranchOrigin::Standard,
         }
     }
 
@@ -1282,6 +1295,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let out_partial = run_branch_and_bound(
             &sp,

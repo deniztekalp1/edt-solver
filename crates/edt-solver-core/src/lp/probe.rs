@@ -823,7 +823,7 @@ impl DualSimplexSolver {
         {
             refactored = true;
             self.meta.solve_telemetry.safe_dual_refactor_calls += 1;
-            self.refactorize_and_recompute(false, RefactorCause::Certificate);
+            self.refactorize_and_recompute(false, RefactorCause::SafeDualRecover);
             safe = self.eval_unscaled_safe_dual_into(
                 obj_override,
                 SafeDualEvalRequest::safe_bound(need_rc),

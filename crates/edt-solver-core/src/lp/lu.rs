@@ -1664,7 +1664,7 @@ mod tests {
             reused
                 .factorize(4, |c, out| out.extend_from_slice(&cols4[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         let cols3_sing = [
             vec![(0, 1.0), (1, 2.0)],
@@ -1708,7 +1708,7 @@ mod tests {
                 out.push((1, 2.0_f64.powi(35)));
             }
         });
-        assert_eq!(res.singular_cols, []);
+        assert_eq!(res.singular_cols, [] as [usize; 0]);
         let mut rho = SparseVec::default();
         fac_dense.btran_unit_exact(0, &mut rho);
         let r1 = rho
@@ -1729,7 +1729,7 @@ mod tests {
             }
             _ => out.push((c, 1.0)),
         });
-        assert_eq!(res_s.singular_cols, []);
+        assert_eq!(res_s.singular_cols, [] as [usize; 0]);
         fac_sparse.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::SparseOnly);
         fac_sparse.btran_unit_exact(0, &mut rho);
         let r1_s = rho
@@ -1753,7 +1753,7 @@ mod tests {
             }
             _ => out.push((c, 1.0)),
         });
-        assert_eq!(res_seed.singular_cols, []);
+        assert_eq!(res_seed.singular_cols, [] as [usize; 0]);
         fac_seed.set_adaptive_mode(crate::lp::lu_adaptive::AdaptiveMode::SparseOnly);
         fac_seed.btran_unit_exact(0, &mut rho);
         let r1_seed = rho
@@ -1851,7 +1851,7 @@ mod tests {
             reused
                 .factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         fresh.factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]));
 
@@ -1870,7 +1870,7 @@ mod tests {
             reused
                 .factorize(16, |c, out| out.extend_from_slice(&big_cols[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         assert_eq!(reused.factorize_exact(0, |_, _| {}).lu_nnz, 0);
         let small_cols = [vec![(0, 3.0), (1, 1.0)], vec![(0, -2.0), (1, 5.0)]];
@@ -1878,13 +1878,13 @@ mod tests {
             reused
                 .factorize_exact(2, |c, out| out.extend_from_slice(&small_cols[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         assert_eq!(
             reused
                 .factorize_exact(4, |c, out| out.extend_from_slice(&cols_exact[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         let (mut x_reused, mut x_fresh) = (vec![1.0, -3.0, 2.5, -0.5], vec![1.0, -3.0, 2.5, -0.5]);
         reused.ftran_dense(&mut x_reused);
@@ -1902,7 +1902,7 @@ mod tests {
         assert_eq!(
             lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         for step in 0..4 {
             let enter = vec![
@@ -1955,7 +1955,7 @@ mod tests {
             assert_eq!(
                 lu.factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
                     .singular_cols,
-                []
+                [] as [usize; 0]
             );
             let rhs = vec![(0, 1.25), (dim / 3, -0.5), (dim - 1, 2.0)];
             let mut sparse_out = SparseVec::default();
@@ -1998,13 +1998,13 @@ mod tests {
             lu_cached
                 .factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         assert_eq!(
             lu_direct
                 .factorize(dim, |c, out| out.extend_from_slice(&cols[c]))
                 .singular_cols,
-            []
+            [] as [usize; 0]
         );
         for step in 0..6 {
             let p = (step * 3) % dim;

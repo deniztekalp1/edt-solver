@@ -1,12 +1,13 @@
 //! Core types, node queue ordering, pseudocost tracking, incumbent tracking, and shared B&B helpers.
 
 use crate::index::{CutId, NodeId};
-use crate::lp::{Basis, LpMethod, LpProblem, LpSolution, NodeBasis};
+use crate::lp::{Basis, DualizePolicy, LpMethod, LpProblem, LpSolution, NodeBasis};
 use crate::presolve::{BlockProjectionCertData, PresolveMap};
 use crate::problem::{MipProblem, ObjSense, VarType};
 pub use crate::reformulate::{
     ObjLattice, certified_lattice_optimal, detect_exact_obj_lattice, round_min_dual_to_lattice,
 };
+use crate::replay::SnapshotCaptureConfig;
 use crate::stats::{SolveStatus, SubsystemTelemetry, TraceEvent};
 use crate::toggles::SolverToggles;
 use std::cmp::Ordering;
@@ -81,8 +82,32 @@ pub struct SearchConfig {
     pub toggles: SolverToggles,
     /// Root LP algorithm selection policy.
     pub lp_method: LpMethod,
+    /// Root LP dualization policy (`Auto`, `Forced`, or `Disabled`).
+    pub lp_dualize: DualizePolicy,
     /// Optional opt-in oracle primal cutoff in original objective space (`--primal-cutoff`).
     pub initial_primal_cutoff: Option<f64>,
+    /// Optional counterfactual replay snapshot capture targets.
+    pub capture: SnapshotCaptureConfig,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            time_limit_s: 60.0,
+            seed: 42,
+            threads: 1,
+            verbosity: SearchVerbosity::Quiet,
+            enable_strong_branching: true,
+            enable_heuristics: true,
+            max_nodes: None,
+            role: SearchRole::TopLevel,
+            toggles: SolverToggles::default(),
+            lp_method: LpMethod::Auto,
+            lp_dualize: DualizePolicy::Auto,
+            initial_primal_cutoff: None,
+            capture: SnapshotCaptureConfig::default(),
+        }
+    }
 }
 
 impl SearchConfig {
@@ -132,9 +157,17 @@ pub(super) enum BranchDir {
     Up,
 }
 
+/// Whether a B&B node was spawned by strong branching or standard branching/setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum BranchOrigin {
+    StrongBranch,
+    #[default]
+    Standard,
+}
+
 /// Branching metadata recorded only for nodes created by a variable branch.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct BranchOrigin {
+pub(super) struct PseudocostOrigin {
     pub(super) var: usize,
     pub(super) dir: BranchDir,
     pub(super) parent_lp_obj: f64,
@@ -313,7 +346,9 @@ pub(super) struct SearchNode {
     /// Parent's optimal basis for warm-starting Dual Simplex (full on plunge, compact when queued).
     pub(super) basis: Option<NodeBasis>,
     /// Branching metadata for pseudocost updates (`None` for root, domain-fixed, or fallback nodes).
-    pub(super) origin: Option<BranchOrigin>,
+    pub(super) origin: Option<PseudocostOrigin>,
+    /// Whether this node was produced directly by a strong-branching decision.
+    pub(super) branch_origin: BranchOrigin,
 }
 
 impl SearchNode {
@@ -326,6 +361,7 @@ impl SearchNode {
             bound_changes: BoundChain::empty(),
             basis: None,
             origin: None,
+            branch_origin: BranchOrigin::Standard,
         }
     }
 }
@@ -485,6 +521,7 @@ pub(super) struct BranchParentMeta<'a> {
     pub(super) basis: &'a Arc<Basis>,
     pub(super) active_cuts: &'a Arc<[CutId]>,
     pub(super) record_pseudocost: bool,
+    pub(super) branch_origin: BranchOrigin,
 }
 
 /// Builds `(left_down, right_up)` child nodes for branching on `meta.bvar`.
@@ -516,12 +553,13 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        origin: meta.record_pseudocost.then_some(BranchOrigin {
+        origin: meta.record_pseudocost.then_some(PseudocostOrigin {
             var: meta.bvar,
             dir: BranchDir::Down,
             parent_lp_obj: meta.parent_lp_obj,
             parent_frac: frac_down,
         }),
+        branch_origin: meta.branch_origin,
     };
     *next_node_id += 1;
 
@@ -541,12 +579,13 @@ pub(super) fn make_branch_children(
             Arc::clone(meta.basis),
             Arc::clone(meta.active_cuts),
         )),
-        origin: meta.record_pseudocost.then_some(BranchOrigin {
+        origin: meta.record_pseudocost.then_some(PseudocostOrigin {
             var: meta.bvar,
             dir: BranchDir::Up,
             parent_lp_obj: meta.parent_lp_obj,
             parent_frac: frac_up,
         }),
+        branch_origin: meta.branch_origin,
     };
     *next_node_id += 1;
     (left, right)

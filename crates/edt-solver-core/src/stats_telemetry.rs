@@ -95,6 +95,29 @@ pub enum BoundPruneSite {
     Other,
 }
 
+/// Economic telemetry for strong-branching effort, yield, and child LP follow-through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrongBranchEconomics {
+    #[serde(default)]
+    pub work_units: u64,
+    #[serde(default)]
+    pub candidates_probed: u64,
+    #[serde(default)]
+    pub certified_prunes: u64,
+    #[serde(default)]
+    pub bound_tightenings: u64,
+    #[serde(default)]
+    pub pseudocost_updates: u64,
+    #[serde(default)]
+    pub selection_flips: u64,
+    #[serde(default)]
+    pub inconclusive_probes: u64,
+    #[serde(default)]
+    pub child_lp_work: u64,
+    #[serde(default)]
+    pub child_lp_iters: u64,
+}
+
 /// Branch-and-Bound tree search telemetry counters and root-bound progression.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct SearchTelemetry {
@@ -124,6 +147,8 @@ pub struct SearchTelemetry {
     pub strong_branch_lp_iters: u64,
     #[serde(default)]
     pub strong_branch_time_s: f64,
+    #[serde(default)]
+    pub sb_economics: StrongBranchEconomics,
     #[serde(default)]
     pub nodes_pruned_bound: u64,
     #[serde(default)]

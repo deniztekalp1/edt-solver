@@ -611,6 +611,7 @@ mod tests {
             toggles,
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         }
     }
 
@@ -744,6 +745,7 @@ mod tests {
             bound_changes: BoundChain::empty(),
             basis: None,
             origin: None,
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -851,6 +853,7 @@ mod tests {
             ]),
             basis: None,
             origin: None,
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),
@@ -938,6 +941,7 @@ mod tests {
             }]),
             basis: None,
             origin: None,
+            branch_origin: crate::search::types::BranchOrigin::Standard,
         });
         assert!(matches!(
             run_serial_node_step(&env, &mut st),

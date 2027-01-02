@@ -5,8 +5,8 @@ use std::time::Duration;
 use crate::budget::{Budget, is_interrupted};
 use crate::lp::crossover::solve_lp_barrier_with_crossover_and_point;
 use crate::lp::{
-    DualSimplexSolver, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus, should_dualize,
-    solve_lp_barrier_with_crossover_profiled, solve_lp_dualized,
+    DualSimplexSolver, DualizePolicy, LpConfig, LpMethod, LpProblem, LpSolution, LpStatus,
+    should_dualize, solve_lp_barrier_with_crossover_profiled, solve_lp_dualized,
 };
 use crate::presolve::{BlockProjectionCertData, compute_checked_price_bound};
 use crate::profiler::{ComponentProfiler, ProfileComponent, ProfileMark};
@@ -52,8 +52,9 @@ pub(super) fn solve_root_lp_dispatch(
     seed: u64,
 ) -> (DualSimplexSolver, LpSolution, Option<Vec<f64>>) {
     let barrier_enabled = env.config.toggles.is_enabled(Component::Barrier);
+    let lp_dualize = env.config.lp_dualize;
     if env.config.lp_method == LpMethod::Barrier && barrier_enabled {
-        let cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, None);
+        let cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, lp_dualize, None);
         let (mut solver, sol, central_pt) =
             solve_lp_barrier_with_crossover_and_point(lean_lp, &cfg, &mut st.metrics.profiler);
         st.metrics.lp_iters += sol.iters;
@@ -61,6 +62,10 @@ pub(super) fn solve_root_lp_dispatch(
         return (solver, sol, central_pt);
     }
 
+    let dualize_probe = LpConfig {
+        dualize: lp_dualize,
+        ..LpConfig::default()
+    };
     if should_run_concurrent_root_race(
         env.config.lp_method,
         env.config.threads,
@@ -71,14 +76,15 @@ pub(super) fn solve_root_lp_dispatch(
         },
         barrier_enabled,
         lean_lp.row_vals.len(),
-    ) && !should_dualize(lean_lp, &LpConfig::default())
+    ) && !should_dualize(lean_lp, &dualize_probe)
     {
         let (solver, sol) =
-            solve_root_lp_concurrent_race(lean_lp, env.budget, seed, &mut st.metrics);
+            solve_root_lp_concurrent_race(lean_lp, env.budget, seed, lp_dualize, &mut st.metrics);
         return (solver, sol, None);
     }
 
-    let (solver, sol) = solve_root_lp_with_recovery(lean_lp, env.budget, seed, &mut st.metrics);
+    let (solver, sol) =
+        solve_root_lp_with_recovery(lean_lp, env.budget, seed, lp_dualize, &mut st.metrics);
     (solver, sol, None)
 }
 
@@ -86,12 +92,14 @@ fn root_lp_config(
     budget: Budget,
     used_iters: u64,
     seed: u64,
+    lp_dualize: DualizePolicy,
     cancel_flag: Option<Arc<AtomicBool>>,
 ) -> LpConfig {
     LpConfig {
         max_iters: budget.global_remaining_lp_iters(used_iters),
         time_limit_s: budget.lp_time_limit_s(f64::INFINITY),
         seed,
+        dualize: lp_dualize,
         cancel_flag,
         ..LpConfig::default()
     }
@@ -119,13 +127,14 @@ fn solve_dual_root_lp_inner(
     budget: Budget,
     used_iters: u64,
     seed: u64,
+    lp_dualize: DualizePolicy,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> RaceResult {
     let mut recoveries = 0u64;
     let mut total_iters = 0u64;
     let mut telemetry = LpTelemetry::default();
     let mut profiler = ComponentProfiler::default();
-    let base_cfg = root_lp_config(budget, used_iters, seed, cancel.cloned());
+    let base_cfg = root_lp_config(budget, used_iters, seed, lp_dualize, cancel.cloned());
     let mark = ProfileMark::start();
     let (mut solver, mut sol) = if cancel.is_none() && should_dualize(lp, &base_cfg) {
         solve_lp_dualized(lp, &base_cfg)
@@ -199,10 +208,11 @@ fn solve_root_lp_with_recovery(
     lp: &LpProblem,
     budget: Budget,
     seed: u64,
+    lp_dualize: DualizePolicy,
     metrics: &mut SearchMetrics,
 ) -> (DualSimplexSolver, LpSolution) {
     merge_race_result(
-        solve_dual_root_lp_inner(lp, budget, metrics.lp_iters, seed, None),
+        solve_dual_root_lp_inner(lp, budget, metrics.lp_iters, seed, lp_dualize, None),
         metrics,
     )
 }
@@ -212,12 +222,13 @@ fn run_cancellable_dual(
     budget: Budget,
     used_iters: u64,
     seed: u64,
+    lp_dualize: DualizePolicy,
     cancel: &Arc<AtomicBool>,
 ) -> RaceResult {
     let mut work_units = 0u64;
     let mut res = {
         let _collect = WorkCollect::new(&mut work_units);
-        solve_dual_root_lp_inner(lp, budget, used_iters, seed, Some(cancel))
+        solve_dual_root_lp_inner(lp, budget, used_iters, seed, lp_dualize, Some(cancel))
     };
     res.work_units = work_units;
     res
@@ -227,6 +238,7 @@ fn solve_root_lp_concurrent_race(
     lp: &LpProblem,
     budget: Budget,
     seed: u64,
+    lp_dualize: DualizePolicy,
     metrics: &mut SearchMetrics,
 ) -> (DualSimplexSolver, LpSolution) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -237,7 +249,7 @@ fn solve_root_lp_concurrent_race(
         let cancel_dual = Arc::clone(&cancel);
         let done_dual = Arc::clone(&done_pair);
         let dual_handle = scope.spawn(move || {
-            let res = run_cancellable_dual(lp, budget, used_iters, seed, &cancel_dual);
+            let res = run_cancellable_dual(lp, budget, used_iters, seed, lp_dualize, &cancel_dual);
             if let Ok(mut done) = done_dual.0.lock() {
                 *done = true;
                 done_dual.1.notify_all();
@@ -267,7 +279,13 @@ fn solve_root_lp_concurrent_race(
             let mut profiler = ComponentProfiler::default();
             let (mut solver, sol) = {
                 let _collect = WorkCollect::new(&mut work_units);
-                let cfg = root_lp_config(budget, used_iters, seed, Some(Arc::clone(&cancel_bar)));
+                let cfg = root_lp_config(
+                    budget,
+                    used_iters,
+                    seed,
+                    lp_dualize,
+                    Some(Arc::clone(&cancel_bar)),
+                );
                 solve_lp_barrier_with_crossover_profiled(lp, &cfg, &mut profiler)
             };
             let telemetry = solver.take_telemetry();
@@ -292,7 +310,7 @@ fn solve_root_lp_concurrent_race(
     });
 
     let Ok(dual) = dual_res else {
-        return solve_root_lp_with_recovery(lp, budget, seed, metrics);
+        return solve_root_lp_with_recovery(lp, budget, seed, lp_dualize, metrics);
     };
     let winner = match bar_res {
         Ok(Some(bar)) if is_conclusive(bar.sol.status) && !is_conclusive(dual.sol.status) => bar,
@@ -336,7 +354,9 @@ pub(super) fn resolve_unbounded_root_lp(
         role: crate::search::SearchRole::SubMip,
         toggles: env.config.toggles.clone(),
         lp_method: LpMethod::DualSimplex,
+        lp_dualize: DualizePolicy::Auto,
         initial_primal_cutoff: None,
+        capture: crate::replay::SnapshotCaptureConfig::default(),
     };
     let feas_prob = SearchProblem {
         orig: &feas_orig,
@@ -658,7 +678,13 @@ pub(super) fn fallback_post_cut_lp_solve(
 ) -> (DualSimplexSolver, LpSolution) {
     let lp_mark = ProfileMark::start();
     let mut solver = DualSimplexSolver::new(&iter.lp, true);
-    let mut cfg = root_lp_config(env.budget, st.metrics.lp_iters, seed, None);
+    let mut cfg = root_lp_config(
+        env.budget,
+        st.metrics.lp_iters,
+        seed,
+        env.config.lp_dualize,
+        None,
+    );
     if let Some(cap) = iter_cap {
         cfg.max_iters = env.budget.remaining_lp_iters(st.metrics.lp_iters, cap) as u64;
     }

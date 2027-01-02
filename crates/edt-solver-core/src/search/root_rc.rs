@@ -610,6 +610,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: LpMethod::DualSimplex,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let env = RootEnv {
             orig_problem: &orig,

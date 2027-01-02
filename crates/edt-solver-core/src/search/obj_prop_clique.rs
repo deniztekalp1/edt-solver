@@ -1029,6 +1029,7 @@ mod tests {
                 toggles: SolverToggles::default(),
                 lp_method: crate::lp::LpMethod::DualSimplex,
                 initial_primal_cutoff: None,
+                ..SearchConfig::default()
             };
             let sp = SearchProblem {
                 orig: &mip,

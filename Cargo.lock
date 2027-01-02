@@ -181,6 +181,7 @@ dependencies = [
  "edt-solver-core",
  "edt-solver-mps",
  "edt-solver-verify",
+ "serde",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -192,6 +193,7 @@ version = "0.1.0"
 dependencies = [
  "rustc-hash",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

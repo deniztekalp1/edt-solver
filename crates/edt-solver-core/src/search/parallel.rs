@@ -14,7 +14,7 @@ use crate::search::restart::{
 };
 use crate::search::tree_cuts::maybe_purge_tree_lp_cuts;
 use crate::search::tree_sep::maybe_separate_tree_cuts_parallel;
-use crate::search::types::SearchNode;
+use crate::search::types::{BranchOrigin, SearchNode};
 use crate::search::{LoopControl, TreeEnv, TreeState, check_stop_limits};
 use crate::stats::{BoundPruneSite, SolveStatus};
 
@@ -36,6 +36,15 @@ fn merge_slot_outcome_stats(st: &mut TreeState<'_, '_>, outcome: &VirtualSlotOut
     st.metrics.profiler.merge(&outcome.profiler);
 }
 
+fn record_step_lp_stats(st: &mut TreeState<'_, '_>, step: &SlotStep) {
+    st.metrics.lp_iters += step.iters;
+    if step.branch_origin == BranchOrigin::StrongBranch {
+        let sb = &mut st.metrics.telemetry.search.sb_economics;
+        sb.child_lp_work = sb.child_lp_work.saturating_add(step.lp_work);
+        sb.child_lp_iters = sb.child_lp_iters.saturating_add(step.iters);
+    }
+}
+
 fn handle_worker_failure(
     st: &mut TreeState<'_, '_>,
     batch_min_dual: f64,
@@ -49,7 +58,7 @@ fn handle_worker_failure(
             }
         });
         for step in outcome.steps {
-            st.metrics.lp_iters += step.iters;
+            record_step_lp_stats(st, &step);
             match step.kind {
                 SlotStepKind::Optimal {
                     outcome: OptimalStepOutcome::Branched(mut node),
@@ -291,7 +300,7 @@ fn merge_single_step(
     step: SlotStep,
     global_infeas: &mut bool,
 ) -> bool {
-    st.metrics.lp_iters += step.iters;
+    record_step_lp_stats(st, &step);
     if let Some(tel) = step.extra_lp_tel {
         st.metrics.telemetry.lp.merge(&tel);
     }
@@ -360,9 +369,11 @@ fn merge_single_step(
         }
         SlotStepKind::UnresolvedNumerical {
             mut node,
+            status,
             fallback_branch,
         } => {
             assign_node_id(st, &mut node);
+            st.maybe_capture_num_fail_snapshot(env, &node, true, status);
             st.handle_numerical_error_node(node, fallback_branch);
             false
         }
@@ -674,6 +685,7 @@ mod tests {
             toggles: SolverToggles::default(),
             lp_method: crate::lp::LpMethod::Auto,
             initial_primal_cutoff: None,
+            ..SearchConfig::default()
         };
         let sp = SearchProblem {
             orig: &prob,
@@ -730,6 +742,7 @@ mod tests {
                     bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
                     origin: None,
+                    branch_origin: BranchOrigin::Standard,
                 },
                 watches: WatchState::new(3),
             },
@@ -743,6 +756,7 @@ mod tests {
                     bound_changes: crate::search::tree_state::BoundChain::empty(),
                     basis: None,
                     origin: None,
+                    branch_origin: BranchOrigin::Standard,
                 },
                 watches: WatchState::new(3),
             },
