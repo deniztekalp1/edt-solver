@@ -261,13 +261,18 @@ pub enum LpStatus {
 }
 
 /// Safe dual certification policy for an LP solve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum SafeDualPolicy {
     /// Certify safe dual bounds, allowing LU refactorization if needed.
     #[default]
     AllowRefactor,
     /// Attempt cheap dual-certificate recovery before rebuilding LU for safe dual bounds.
     RecoverBeforeRefactor,
+    /// Certify via `RecoverBeforeRefactor` only when the LP can improve over
+    /// `min_gain_floor`, threaten `dual_obj_cutoff` / `DualCutoff`, or trigger local
+    /// reduced-cost fixing. Otherwise skip Neumaier-Shcherbina certification so callers
+    /// soundly retain their already-certified parent dual bound.
+    LazyCertify { min_gain_floor: f64 },
     /// Skip Neumaier-Shcherbina safe dual certification (ONLY for non-certifying primal heuristics).
     Skip,
 }
