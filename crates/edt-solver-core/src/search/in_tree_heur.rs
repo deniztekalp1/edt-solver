@@ -8,8 +8,10 @@ use crate::lp::{DualSimplexSolver, LpSolution};
 use crate::search::diving::try_rins_dive;
 use crate::search::diving::{DiveMode, try_diving_heuristic};
 use crate::search::feas_jump::{FeasJumpConfig, FeasJumpInput, try_feasibility_jump_with_bounds};
-use crate::search::heur_schedule::{InTreeHeurState, LnsOutcome, MissingFeasKind, NodePace};
-use crate::search::heur_schedule::{STAGNANT_LNS_MIN_GAP, STAGNANT_LNS_MIN_NODES};
+use crate::search::heur_schedule::{
+    InTreeHeurState, LNS_STAGNANT_MAX_COOLDOWN_DELTA, LNS_STAGNANT_UNDER_CAP_COOLDOWN_DELTA,
+    LnsDualRegime, LnsOutcome, MissingFeasKind, NodePace, STAGNANT_LNS_MIN_GAP,
+};
 use crate::search::heuristics::{HeurCtx, RoundingMode, try_rounding_heuristic};
 use crate::search::polish::{SwapLpRepair, SwapPolishCtx, polish_binary_2opt};
 use crate::search::submip::FixRateAdapter;
@@ -345,6 +347,12 @@ fn exec_missing_feas_dive_or_rens(
     rem_global: u64,
 ) -> Option<(bool, bool)> {
     let before = st.metrics.lp_iters;
+    let (rens_max_nodes, rens_budget_mode) = if is_rens {
+        st.heur
+            .missing_feas_rens_budget(before, st.ctrl.nodes_processed)
+    } else {
+        (80, SubMipBudgetMode::Standard)
+    };
     let slot = if is_rens {
         &mut st.heur.rens
     } else {
@@ -358,9 +366,9 @@ fn exec_missing_feas_dive_or_rens(
     let imp = if is_rens {
         let opts = NodeSubMipOpts {
             use_node_bounds: true,
-            max_nodes: 80,
+            max_nodes: rens_max_nodes,
             max_lp_iters: Some(rem_global),
-            budget_mode: SubMipBudgetMode::Standard,
+            budget_mode: rens_budget_mode,
             seed: InTreeHeurState::mix_seed(
                 env.config.seed,
                 503,
@@ -672,20 +680,21 @@ fn should_try_crossover(st: &TreeState<'_, '_>, pass: usize, compact_retries: u8
         && st.heur.rins_submip.calls % 4 == 3
 }
 
+#[derive(Clone, Copy)]
+struct LnsTriggerState {
+    regime: LnsDualRegime,
+    dual_stagnant: u64,
+    submip_ms: bool,
+}
+
 fn build_lns_pass_opts(
     env: &TreeEnv<'_>,
     st: &TreeState<'_, '_>,
     compact_retries: u8,
     rem_lns_lp: u64,
-    stagnant: bool,
+    regime: LnsDualRegime,
 ) -> NodeSubMipOpts {
-    let productive = st.heur.rins_submip.is_productive();
-    let (max_nodes, budget_mode) = match (productive, stagnant) {
-        (true, true) => (260, SubMipBudgetMode::Expanded),
-        (false, true) => (200, SubMipBudgetMode::Expanded),
-        (true, false) => (150, SubMipBudgetMode::Expanded),
-        (false, false) => (90, SubMipBudgetMode::Standard),
-    };
+    let (max_nodes, budget_mode) = st.heur.lns_submip_budget(st.metrics.lp_iters, regime);
     let seed = InTreeHeurState::mix_seed(
         env.config.seed,
         0,
@@ -705,6 +714,57 @@ fn build_lns_pass_opts(
     }
 }
 
+fn lns_trigger_state(st: &TreeState<'_, '_>, global_dual: f64, open_gap: f64) -> LnsTriggerState {
+    let nodes = st.ctrl.nodes_processed;
+    let dual_stagnant = st.br.dual_stagnation.stagnant_nodes(nodes);
+    let regime = LnsDualRegime::detect(dual_stagnant, global_dual, st.br.root_min_dual, open_gap);
+    let under_half_cap = st.heur.lns_under_half_cap(st.metrics.lp_iters);
+    let submip_ms = matches!(nodes, 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384)
+        || (regime.is_root_stagnant() && under_half_cap && matches!(nodes, 64 | 128))
+        || (regime.is_stagnant() && nodes > 16384 && nodes.is_multiple_of(16384));
+    LnsTriggerState {
+        regime,
+        dual_stagnant,
+        submip_ms,
+    }
+}
+
+fn record_lns_pass_outcome(
+    st: &mut TreeState<'_, '_>,
+    delta_lp: u64,
+    improved: bool,
+    pace: NodePace,
+    trig: LnsTriggerState,
+) {
+    let stag_cap =
+        if trig.regime.is_root_stagnant() && st.heur.lns_under_half_cap(st.metrics.lp_iters) {
+            LNS_STAGNANT_UNDER_CAP_COOLDOWN_DELTA
+        } else {
+            LNS_STAGNANT_MAX_COOLDOWN_DELTA
+        };
+    let outcome = if improved {
+        LnsOutcome::Improved
+    } else {
+        LnsOutcome::NoImprove {
+            skipped_trivial: delta_lp == 0,
+        }
+    };
+    let stag_nodes = if trig.regime.is_stagnant() {
+        trig.dual_stagnant
+    } else {
+        0
+    };
+    InTreeHeurState::record_lns_outcome(
+        &mut st.heur.rins_submip,
+        st.metrics.lp_iters,
+        delta_lp,
+        outcome,
+        pace,
+        stag_nodes,
+        stag_cap,
+    );
+}
+
 fn run_periodic_rins_or_crossover(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
@@ -715,24 +775,14 @@ fn run_periodic_rins_or_crossover(
     if !env.config.toggles.is_enabled(Component::RinsSubmip) {
         return false;
     }
-    let dual_stagnant = st
-        .br
-        .dual_stagnation
-        .stagnant_nodes(st.ctrl.nodes_processed);
-    let stagnant = dual_stagnant >= STAGNANT_LNS_MIN_NODES && open_gap > STAGNANT_LNS_MIN_GAP;
-    let submip_ms = matches!(
-        st.ctrl.nodes_processed,
-        256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384
-    ) || (stagnant
-        && st.ctrl.nodes_processed > 16384
-        && st.ctrl.nodes_processed.is_multiple_of(16384));
+    let trig = lns_trigger_state(st, global_dual, open_gap);
     if !budget_allows(env, st)
-        || !st.heur.lns_ready(
+        || !st.heur.lns_ready_for_regime(
             st.metrics.lp_iters,
-            submip_ms,
+            trig.submip_ms,
             &st.heur.rins_submip,
             open_gap,
-            dual_stagnant,
+            trig.regime,
         )
     {
         return false;
@@ -745,7 +795,11 @@ fn run_periodic_rins_or_crossover(
     let slow = st
         .heur
         .is_slow_node(st.metrics.lp_iters, st.ctrl.nodes_processed);
-    let max_passes = if slow || stagnant { 3usize } else { 1 };
+    let max_passes = if slow || trig.regime.is_stagnant() {
+        3usize
+    } else {
+        1
+    };
     let (mut pass, mut compact_retries) = (0usize, 0u8);
     while pass < max_passes {
         let (Some(cur_best), Some(inc_sol)) = (st.inc.min_obj(), st.inc.clone_orig_sol()) else {
@@ -755,7 +809,11 @@ fn run_periodic_rins_or_crossover(
         if rem_lns_lp == 0 {
             break;
         }
-        let pass_min_gap = if stagnant { STAGNANT_LNS_MIN_GAP } else { 0.02 };
+        let pass_min_gap = if trig.regime.is_stagnant() {
+            STAGNANT_LNS_MIN_GAP
+        } else {
+            0.02
+        };
         if pass > 0
             && (relative_gap(cur_best, global_dual) <= pass_min_gap || !budget_allows(env, st))
         {
@@ -763,7 +821,7 @@ fn run_periodic_rins_or_crossover(
         }
         let before = st.metrics.lp_iters;
         let try_crossover = should_try_crossover(st, pass, compact_retries);
-        let opts = build_lns_pass_opts(env, st, compact_retries, rem_lns_lp, stagnant);
+        let opts = build_lns_pass_opts(env, st, compact_retries, rem_lns_lp, trig.regime);
         let (res, ran_crossover) =
             run_lns_candidate_submip(env, st, n, opts, &inc_sol, (adaptive, try_crossover));
         let delta_lp = st.metrics.lp_iters.saturating_sub(before);
@@ -773,25 +831,15 @@ fn run_periodic_rins_or_crossover(
                 .record_outcome(res.outcome, res.fixing_rate_pct);
             let cheap_retry = res.outcome == HeurOutcome::CompactCapExceeded
                 || (delta_lp <= 500 && FixRateAdapter::should_immediate_retry(res.outcome));
-            if !res.improved && cheap_retry && compact_retries < 1 {
+            let has_retry_rem = st.heur.remaining_lns_lp_iters(st.metrics.lp_iters) > delta_lp;
+            if !res.improved && cheap_retry && compact_retries < 1 && has_retry_rem {
+                st.heur.rins_submip.lp_iters =
+                    st.heur.rins_submip.lp_iters.saturating_add(delta_lp);
                 compact_retries += 1;
                 continue;
             }
         }
-        InTreeHeurState::record_lns_outcome(
-            &mut st.heur.rins_submip,
-            st.metrics.lp_iters,
-            delta_lp,
-            if res.improved {
-                LnsOutcome::Improved
-            } else {
-                LnsOutcome::NoImprove {
-                    skipped_trivial: delta_lp == 0,
-                }
-            },
-            NodePace::from_slow(slow),
-            if stagnant { dual_stagnant } else { 0 },
-        );
+        record_lns_pass_outcome(st, delta_lp, res.improved, NodePace::from_slow(slow), trig);
         if !res.improved {
             break;
         }

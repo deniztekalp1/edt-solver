@@ -38,8 +38,14 @@ pub(super) const LNS_BASE_LP_DELTA: u64 = 3_500;
 pub(super) const LNS_REWARD_LP_DELTA: u64 = 2_000;
 /// Maximum LP-iteration backoff for consecutive zero-yield LNS calls.
 pub(super) const LNS_MAX_BACKOFF_DELTA: u64 = 96_000;
+/// Maximum LP-iteration cooldown for LNS calls during dual stagnation.
+pub(super) const LNS_STAGNANT_MAX_COOLDOWN_DELTA: u64 = 20_000;
+/// Tighter LP-iteration cooldown cap when dual is stagnant and LNS uses under half its cap.
+pub(super) const LNS_STAGNANT_UNDER_CAP_COOLDOWN_DELTA: u64 = 10_000;
 /// Base LP-iteration spacing for ongoing missing-feasible recovery.
 pub(super) const MISSING_FEAS_BASE_LP_DELTA: u64 = 4_000;
+/// Maximum LP-iteration backoff for consecutive zero-yield missing-feasible heuristic calls.
+pub(super) const MISSING_FEAS_MAX_BACKOFF_DELTA: u64 = 24_000;
 
 /// Rotating feasibility strategy dispatched while no incumbent is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +129,45 @@ pub(super) struct InTreeHeurState {
     pub(super) inc: IncWatermarks,
     feas: MissingFeasSched,
     pub(super) rins_fix_adapter: FixRateAdapter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LnsDualRegime {
+    Moving,
+    Stagnant,
+    RootStagnant,
+}
+
+impl LnsDualRegime {
+    #[inline]
+    pub(super) const fn is_stagnant(self) -> bool {
+        matches!(self, Self::Stagnant | Self::RootStagnant)
+    }
+
+    #[inline]
+    pub(super) const fn is_root_stagnant(self) -> bool {
+        matches!(self, Self::RootStagnant)
+    }
+
+    #[inline]
+    pub(super) fn detect(
+        dual_stagnant_nodes: u64,
+        global_dual: f64,
+        root_min_dual: f64,
+        open_gap: f64,
+    ) -> Self {
+        if dual_stagnant_nodes < STAGNANT_LNS_MIN_NODES || open_gap <= STAGNANT_LNS_MIN_GAP {
+            return Self::Moving;
+        }
+        let near_root = global_dual.is_finite()
+            && root_min_dual.is_finite()
+            && global_dual <= root_min_dual + 1e-5 * (1.0 + root_min_dual.abs());
+        if near_root {
+            Self::RootStagnant
+        } else {
+            Self::Stagnant
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,18 +276,45 @@ impl InTreeHeurState {
     pub(super) const fn missing_feas_delta(rounds: u32) -> u64 {
         match rounds {
             0..=8 => MISSING_FEAS_BASE_LP_DELTA,
-            9..=16 => 5_500,
-            17..=32 => 7_500,
-            _ => 10_000,
+            9..=24 => 5_000,
+            _ => 6_000,
         }
     }
 
     /// Returns `true` when the continuous work-bounded missing-feasible scheduler should fire.
     pub(super) fn missing_feas_ready(&self, total_lp_iters: u64, nodes_processed: u64) -> bool {
+        let periodic_ms = matches!(nodes_processed, 2 | 8 | 24 | 64)
+            || (nodes_processed > 64 && nodes_processed.is_multiple_of(64));
         self.within_global_work_cap(total_lp_iters, false)
             && (total_lp_iters >= self.feas.next_lp_iters
-                || (matches!(nodes_processed, 2 | 8 | 24 | 64)
-                    && total_lp_iters >= self.feas.last_lp_iters.saturating_add(1_500)))
+                || (periodic_ms && total_lp_iters >= self.feas.last_lp_iters.saturating_add(1_500)))
+    }
+
+    /// Adaptive `max_nodes` and budget mode for missing-feasible RENS sub-MIPs.
+    ///
+    /// Escalates up to `250` nodes once search has moved past initial nodes without
+    /// an incumbent, while callers still enforce `remaining_global_heur_lp_iters` and `budget`.
+    #[inline]
+    pub(super) fn missing_feas_rens_budget(
+        &self,
+        total_lp_iters: u64,
+        nodes_processed: u64,
+    ) -> (u64, SubMipBudgetMode) {
+        if nodes_processed < 64 && self.rens.calls < 2 {
+            return (80, SubMipBudgetMode::Standard);
+        }
+        let rem = self.remaining_global_heur_lp_iters(total_lp_iters);
+        let max_nodes = if nodes_processed >= 256 || self.rens.calls >= 4 {
+            250
+        } else {
+            180
+        };
+        let mode = if rem >= 8_000 {
+            SubMipBudgetMode::Expanded
+        } else {
+            SubMipBudgetMode::Standard
+        };
+        (max_nodes, mode)
     }
 
     /// Selects the next missing-feasible strategy in a deterministic 3-way rotation.
@@ -291,7 +363,7 @@ impl InTreeHeurState {
             slot.zero_yield = slot.zero_yield.saturating_add(1).min(7);
             let backoff = MISSING_FEAS_BASE_LP_DELTA
                 .saturating_mul(1u64 << u32::from(slot.zero_yield.saturating_sub(1).min(6)))
-                .min(256_000);
+                .min(MISSING_FEAS_MAX_BACKOFF_DELTA);
             slot.next_lp_iters = total_lp_iters.saturating_add(backoff);
         }
     }
@@ -317,7 +389,38 @@ impl InTreeHeurState {
         }
     }
 
-    /// Returns `true` when an LNS slot (`rins_submip` / crossover) should run on this node.
+    /// Returns `true` when cumulative LNS LP iterations are below half of the allowed `15%` cap.
+    #[inline]
+    pub(super) fn lns_under_half_cap(&self, total_lp_iters: u64) -> bool {
+        u128::from(self.lns_lp_iters()) * 200
+            < u128::from(total_lp_iters) * u128::from(MAX_LNS_WORK_PCT)
+    }
+
+    /// State-aware LNS sub-MIP node limit and budget mode.
+    ///
+    /// Preserves the standard `90`-node budget on moving-dual trees so early calls do not
+    /// drain the share cap, and escalates up to `300` nodes only when the dual bound is
+    /// stagnant at `root_min_dual` while LNS share is below half of its `15%` cap.
+    #[inline]
+    pub(super) fn lns_submip_budget(
+        &self,
+        total_lp_iters: u64,
+        regime: LnsDualRegime,
+    ) -> (u64, SubMipBudgetMode) {
+        let productive = self.rins_submip.is_productive();
+        let under_half_cap = self.lns_under_half_cap(total_lp_iters);
+        if regime.is_root_stagnant() && under_half_cap {
+            return (300, SubMipBudgetMode::Expanded);
+        }
+        match (productive, regime.is_stagnant()) {
+            (true, true) => (260, SubMipBudgetMode::Expanded),
+            (false, true) => (200, SubMipBudgetMode::Expanded),
+            (true, false) => (150, SubMipBudgetMode::Expanded),
+            (false, false) => (90, SubMipBudgetMode::Standard),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn lns_ready(
         &self,
         total_lp_iters: u64,
@@ -326,18 +429,37 @@ impl InTreeHeurState {
         open_gap: f64,
         dual_stagnant_nodes: u64,
     ) -> bool {
+        let regime =
+            if dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES && open_gap > STAGNANT_LNS_MIN_GAP {
+                LnsDualRegime::Stagnant
+            } else {
+                LnsDualRegime::Moving
+            };
+        self.lns_ready_for_regime(total_lp_iters, node_milestone, slot, open_gap, regime)
+    }
+
+    /// Returns `true` when an LNS slot (`rins_submip` / crossover) should run on this node.
+    pub(super) fn lns_ready_for_regime(
+        &self,
+        total_lp_iters: u64,
+        node_milestone: bool,
+        slot: &HeurSlot,
+        open_gap: f64,
+        regime: LnsDualRegime,
+    ) -> bool {
         if self.remaining_lns_lp_iters(total_lp_iters) == 0 {
             return false;
         }
-        let stagnant_small_gap = dual_stagnant_nodes >= STAGNANT_LNS_MIN_NODES
+        let stagnant_small_gap = regime.is_stagnant()
             && open_gap > STAGNANT_LNS_MIN_GAP
             && open_gap <= PERIODIC_LNS_GAP_THRESHOLD;
+        let under_half_cap = self.lns_under_half_cap(total_lp_iters);
         let lp_due = total_lp_iters >= slot.next_lp_iters
             && (open_gap > PERIODIC_LNS_GAP_THRESHOLD
                 || (slot.is_productive() && open_gap > 0.005)
                 || stagnant_small_gap);
-        let ms_due =
-            node_milestone && slot.zero_yield < 4 && (open_gap > 0.005 || stagnant_small_gap);
+        let ms_unblocked = slot.zero_yield < 4 || (regime.is_root_stagnant() && under_half_cap);
+        let ms_due = node_milestone && ms_unblocked && (open_gap > 0.005 || stagnant_small_gap);
         lp_due || ms_due
     }
 
@@ -362,6 +484,7 @@ impl InTreeHeurState {
         outcome: LnsOutcome,
         pace: NodePace,
         dual_stagnant_nodes: u64,
+        stagnant_cooldown_cap: u64,
     ) {
         slot.calls = slot.calls.saturating_add(1);
         slot.lp_iters = slot.lp_iters.saturating_add(delta_lp);
@@ -379,7 +502,7 @@ impl InTreeHeurState {
         let eff_pace = if stagnant_dual { NodePace::Slow } else { pace };
         let mut delta = Self::lns_cooldown(slot.zero_yield, outcome, eff_pace);
         if stagnant_dual && !matches!(outcome, LnsOutcome::Improved) {
-            delta = delta.min(20_000);
+            delta = delta.min(stagnant_cooldown_cap);
         }
         slot.next_lp_iters = total_lp_iters.saturating_add(delta);
     }
@@ -955,6 +1078,7 @@ mod tests {
             },
             NodePace::Slow,
             0,
+            LNS_STAGNANT_MAX_COOLDOWN_DELTA,
         );
         assert_eq!(st.rins_submip.zero_yield, 1);
         assert_eq!(st.rins_submip.next_lp_iters, 22_000);
@@ -968,6 +1092,7 @@ mod tests {
             },
             NodePace::Slow,
             0,
+            LNS_STAGNANT_MAX_COOLDOWN_DELTA,
         );
         assert_eq!(st.rins_submip.zero_yield, 2);
         assert_eq!(st.rins_submip.next_lp_iters, 36_000);
@@ -981,6 +1106,7 @@ mod tests {
             },
             NodePace::Slow,
             0,
+            LNS_STAGNANT_MAX_COOLDOWN_DELTA,
         );
         assert_eq!(st.rins_submip.zero_yield, 3);
         assert_eq!(st.rins_submip.next_lp_iters, 64_000);
@@ -993,6 +1119,7 @@ mod tests {
             LnsOutcome::Improved,
             NodePace::Slow,
             0,
+            LNS_STAGNANT_MAX_COOLDOWN_DELTA,
         );
         assert_eq!(st.rins_submip.zero_yield, 0);
         assert!(st.rins_submip.is_productive());
@@ -1050,6 +1177,7 @@ mod tests {
                 },
                 NodePace::Normal,
                 0,
+                LNS_STAGNANT_MAX_COOLDOWN_DELTA,
             );
             InTreeHeurState::record_lns_outcome(
                 &mut stag,
@@ -1060,6 +1188,7 @@ mod tests {
                 },
                 NodePace::Normal,
                 STAGNANT_LNS_MIN_NODES,
+                LNS_STAGNANT_MAX_COOLDOWN_DELTA,
             );
         }
         assert_eq!(moving.next_lp_iters - 500_000, LNS_MAX_BACKOFF_DELTA);
@@ -1067,16 +1196,17 @@ mod tests {
     }
 
     #[test]
-    fn missing_feas_slot_backoff_scales_to_256k_and_resets_on_improvement() {
+    fn missing_feas_slot_backoff_caps_at_24k_and_resets_on_improvement() {
         let mut slot = HeurSlot::default();
         let expected_deltas = [
-            4_000u64, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 256_000,
+            4_000u64, 8_000, 16_000, 24_000, 24_000, 24_000, 24_000, 24_000,
         ];
         let mut cur_lp = 10_000u64;
         for (i, &exp) in expected_deltas.iter().enumerate() {
             InTreeHeurState::record_missing_feas_slot_outcome(&mut slot, cur_lp, false);
             assert_eq!(slot.zero_yield, ((i + 1).min(7)) as u8);
             assert_eq!(slot.next_lp_iters - cur_lp, exp);
+            assert!(slot.next_lp_iters - cur_lp <= MISSING_FEAS_MAX_BACKOFF_DELTA);
             if slot.zero_yield >= 2 {
                 assert!(!InTreeHeurState::missing_feas_slot_ready(
                     &slot,
@@ -1094,6 +1224,91 @@ mod tests {
         assert_eq!(slot.improved_calls, 1);
         assert_eq!(slot.next_lp_iters, cur_lp);
         assert!(InTreeHeurState::missing_feas_slot_ready(&slot, cur_lp));
+    }
+
+    #[test]
+    fn missing_feas_rens_budget_and_milestones_lift_starvation_under_work_cap() {
+        let mut st = InTreeHeurState::new(1_000, 1_000, None, FixRateAdapter::default());
+        assert_eq!(
+            st.missing_feas_rens_budget(20_000, 10),
+            (80, SubMipBudgetMode::Standard)
+        );
+        assert_eq!(
+            st.missing_feas_rens_budget(100_000, 64),
+            (180, SubMipBudgetMode::Expanded)
+        );
+        assert_eq!(
+            st.missing_feas_rens_budget(100_000, 256),
+            (250, SubMipBudgetMode::Expanded)
+        );
+        // Periodic node-64 milestones trigger past initial nodes when LP headroom permits.
+        st.record_missing_feas_round(10_000, 1);
+        assert!(st.missing_feas_ready(11_500, 128));
+        assert!(!st.missing_feas_ready(11_500, 129));
+        // Tight global heuristic headroom stays strictly bounded by 18% cap.
+        st.rens.lp_iters = 17_500;
+        assert_eq!(
+            st.missing_feas_rens_budget(100_000, 256),
+            (250, SubMipBudgetMode::Standard)
+        );
+        st.rens.lp_iters = 18_500;
+        assert!(!st.missing_feas_ready(100_000, 128));
+    }
+
+    #[test]
+    fn state_aware_lns_lifts_root_stagnation_starvation_while_preserving_work_caps() {
+        let mut st = InTreeHeurState::new(1_000, 1_000, Some(100.0), FixRateAdapter::default());
+        assert_eq!(
+            LnsDualRegime::detect(4, 50.0, 50.0, 0.20),
+            LnsDualRegime::Moving
+        );
+        assert_eq!(
+            LnsDualRegime::detect(STAGNANT_LNS_MIN_NODES, 50.0, 50.0, 0.20),
+            LnsDualRegime::RootStagnant
+        );
+        assert_eq!(
+            LnsDualRegime::detect(STAGNANT_LNS_MIN_NODES, 55.0, 50.0, 0.20),
+            LnsDualRegime::Stagnant
+        );
+
+        let total_lp = 100_000u64;
+        assert_eq!(
+            st.lns_submip_budget(total_lp, LnsDualRegime::Moving),
+            (90, SubMipBudgetMode::Standard)
+        );
+        st.rins_submip.lp_iters = 5_000; // 5% < 7.5% (half of 15% cap)
+        assert!(st.lns_under_half_cap(total_lp));
+        assert_eq!(
+            st.lns_submip_budget(total_lp, LnsDualRegime::RootStagnant),
+            (300, SubMipBudgetMode::Expanded)
+        );
+        // Milestones stay unblocked under half cap even after zero_yield >= 4.
+        st.rins_submip.zero_yield = 5;
+        st.rins_submip.next_lp_iters = total_lp + 50_000;
+        assert!(st.lns_ready_for_regime(
+            total_lp,
+            true,
+            &st.rins_submip,
+            0.05,
+            LnsDualRegime::RootStagnant,
+        ));
+
+        // Above half cap, escalation moderates and strict 15% cap still hard-blocks.
+        st.rins_submip.lp_iters = 8_000;
+        assert!(!st.lns_under_half_cap(total_lp));
+        assert_eq!(
+            st.lns_submip_budget(total_lp, LnsDualRegime::RootStagnant),
+            (200, SubMipBudgetMode::Expanded)
+        );
+        st.rins_submip.lp_iters = 15_000;
+        assert_eq!(st.remaining_lns_lp_iters(total_lp), 0);
+        assert!(!st.lns_ready_for_regime(
+            total_lp,
+            true,
+            &st.rins_submip,
+            0.10,
+            LnsDualRegime::RootStagnant,
+        ));
     }
 
     #[test]
