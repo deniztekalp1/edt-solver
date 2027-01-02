@@ -254,6 +254,7 @@ struct TreeControlState {
     nodes_processed: u64,
     pruned_tree_weight: f64,
     unresolved_nodes: Vec<SearchNode>,
+    overflow_unresolved_nodes: u64,
     num_err_branches: usize,
     next_node_id: u64,
     incomplete: bool,
@@ -390,12 +391,21 @@ impl<'a, 'b> TreeState<'a, 'b> {
     }
 
     fn fathom_tree_at_root(&mut self) {
-        let unres = self.ctrl.unresolved_nodes.len() as u64;
-        let rem = self.total_open_nodes() as u64 + unres;
+        let overflow_unres = if self.ctrl.worker_failed {
+            0
+        } else {
+            self.ctrl.overflow_unresolved_nodes
+        };
+        let unres = (self.ctrl.unresolved_nodes.len() as u64).saturating_add(overflow_unres);
+        let rem = (self.total_open_nodes() as u64).saturating_add(unres);
         self.record_bound_prune(crate::stats::BoundPruneSite::Other, rem.max(1));
         self.metrics.telemetry.search.unresolved_nodes_fathomed += unres;
         self.clear_all_open_nodes();
         self.ctrl.unresolved_nodes.clear();
+        if !self.ctrl.worker_failed {
+            self.ctrl.overflow_unresolved_nodes = 0;
+            self.ctrl.lost_node_min_dual = None;
+        }
         self.ctrl.pruned_tree_weight = 1.0;
         self.prop.obj_prop.root_proven_optimal = true;
     }
@@ -517,6 +527,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
                 nodes_processed: 1,
                 pruned_tree_weight: 0.0,
                 unresolved_nodes: Vec::new(),
+                overflow_unresolved_nodes: 0,
                 num_err_branches: 0,
                 next_node_id: 1,
                 incomplete: false,
@@ -537,16 +548,22 @@ impl<'a, 'b> TreeState<'a, 'b> {
         self.fathom_unresolved_nodes();
         self.fathom_carried_plunge();
         self.metrics.telemetry.search.pruned_tree_weight = self.ctrl.pruned_tree_weight;
-        self.metrics.telemetry.search.unresolved_nodes_remaining = self.ctrl.unresolved_nodes.len();
+        let unresolved_remaining = self
+            .ctrl
+            .unresolved_nodes
+            .len()
+            .saturating_add(self.ctrl.overflow_unresolved_nodes as usize);
+        self.metrics.telemetry.search.unresolved_nodes_remaining = unresolved_remaining;
         self.metrics.drain_lp(&mut self.cuts.lp_solver);
         self.metrics.telemetry.cut_pool = self.cuts.cut_cache.pool.stats();
 
+        let has_unresolved = unresolved_remaining > 0 || self.ctrl.lost_node_min_dual.is_some();
         let (status, db) = if !self.ctrl.incomplete
             && !self.ctrl.worker_failed
             && self.exec.plunge().active_node.is_none()
             && self.carried_plunge_count() == 0
             && self.ctrl.open_nodes.is_empty()
-            && self.ctrl.unresolved_nodes.is_empty()
+            && !has_unresolved
         {
             (self.inc.fathomed_status(), None)
         } else {
@@ -554,9 +571,7 @@ impl<'a, 'b> TreeState<'a, 'b> {
             if let Some(best_min) = self.inc.min_obj() {
                 min_db = min_db.min(best_min);
             }
-            let status = if self.ctrl.worker_failed
-                || (!self.ctrl.incomplete && !self.ctrl.unresolved_nodes.is_empty())
-            {
+            let status = if self.ctrl.worker_failed || (!self.ctrl.incomplete && has_unresolved) {
                 SolveStatus::Unknown
             } else {
                 self.ctrl.stop_reason
@@ -1153,26 +1168,95 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_numerical_node_cap_stops_gracefully_with_unknown() {
+    fn unresolved_numerical_node_overflow_folds_without_early_abort() {
         let mut trace = TraceLog::default();
         let Some((_prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
             return;
         };
-        for i in 1..MAX_UNRESOLVED_NODES {
+        st.push_open_node(dummy_unresolved_node(99_999, -1.5));
+        for i in 1..=MAX_UNRESOLVED_NODES {
             assert!(!st.record_unresolved_node(dummy_unresolved_node(i as u64, -2.5)));
         }
-        assert!(
-            st.record_unresolved_node(dummy_unresolved_node(MAX_UNRESOLVED_NODES as u64, -2.5))
-        );
-        assert!(st.ctrl.incomplete);
-        assert_eq!(st.ctrl.stop_reason, SolveStatus::Unknown);
+        assert_eq!(st.ctrl.unresolved_nodes.len(), MAX_UNRESOLVED_NODES);
+        assert_eq!(st.ctrl.overflow_unresolved_nodes, 0);
+        assert_eq!(st.ctrl.lost_node_min_dual, None);
+        assert!(!st.ctrl.incomplete);
 
+        assert!(!st.record_unresolved_node(dummy_unresolved_node(
+            (MAX_UNRESOLVED_NODES + 1) as u64,
+            -2.0
+        )));
+        assert!(!st.record_unresolved_node(dummy_unresolved_node(
+            (MAX_UNRESOLVED_NODES + 2) as u64,
+            -2.25
+        )));
+        assert!(!st.ctrl.incomplete);
+        assert_eq!(st.ctrl.unresolved_nodes.len(), MAX_UNRESOLVED_NODES);
+        assert_eq!(st.ctrl.overflow_unresolved_nodes, 2);
+        assert_eq!(st.ctrl.lost_node_min_dual, Some(-2.25));
+        assert!((st.current_dual_bound(None) - (-2.5)).abs() < 1e-9);
+
+        st.clear_all_open_nodes();
         let out = st.finish();
         assert_eq!(out.status, SolveStatus::Unknown);
+        assert!(out.dual_bound.is_some_and(|db| (db - (-2.5)).abs() < 1e-6));
         assert_eq!(
             out.telemetry.search.unresolved_nodes_remaining,
-            MAX_UNRESOLVED_NODES
+            MAX_UNRESOLVED_NODES + 2
         );
+    }
+
+    #[test]
+    fn unresolved_overflow_fathoms_on_incumbent_unless_worker_failed() {
+        let mut trace = TraceLog::default();
+        let Some((prob, mut st)) = make_unresolved_test_tree(&mut trace) else {
+            return;
+        };
+        for i in 1..=(MAX_UNRESOLVED_NODES + 3) {
+            assert!(!st.record_unresolved_node(dummy_unresolved_node(i as u64, -2.0)));
+        }
+        assert_eq!(st.ctrl.overflow_unresolved_nodes, 3);
+        assert_eq!(st.ctrl.lost_node_min_dual, Some(-2.0));
+        assert!(st.try_accept_incumbent(
+            &prob,
+            vec![1.0, 1.0, 0.0],
+            NodeId(50_000),
+            "test",
+            Budget::unbounded()
+        ));
+        assert_eq!(st.ctrl.unresolved_nodes.len(), 0);
+        assert_eq!(st.ctrl.overflow_unresolved_nodes, 0);
+        assert_eq!(st.ctrl.lost_node_min_dual, None);
+        let out = st.finish();
+        assert_eq!(out.status, SolveStatus::Optimal);
+        assert_eq!(out.primal_bound(&prob), Some(-2.0));
+        assert_eq!(out.dual_bound, Some(-2.0));
+        assert_eq!(
+            out.telemetry.search.unresolved_nodes_fathomed,
+            (MAX_UNRESOLVED_NODES + 3) as u64
+        );
+        assert_eq!(out.telemetry.search.unresolved_nodes_remaining, 0);
+
+        let mut trace_wf = TraceLog::default();
+        let Some((prob_wf, mut st_wf)) = make_unresolved_test_tree(&mut trace_wf) else {
+            return;
+        };
+        for i in 1..=(MAX_UNRESOLVED_NODES + 1) {
+            assert!(!st_wf.record_unresolved_node(dummy_unresolved_node(i as u64, -2.0)));
+        }
+        st_wf.ctrl.worker_failed = true;
+        assert!(st_wf.try_accept_incumbent(
+            &prob_wf,
+            vec![1.0, 1.0, 0.0],
+            NodeId(60_000),
+            "test",
+            Budget::unbounded()
+        ));
+        assert_eq!(st_wf.ctrl.overflow_unresolved_nodes, 1);
+        assert_eq!(st_wf.ctrl.lost_node_min_dual, Some(-2.0));
+        let out_wf = st_wf.finish();
+        assert_eq!(out_wf.status, SolveStatus::Unknown);
+        assert_eq!(out_wf.primal_bound(&prob_wf), Some(-2.0));
     }
 
     #[test]

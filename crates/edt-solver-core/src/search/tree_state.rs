@@ -19,7 +19,6 @@ use crate::search::types::{BoundChange, BranchOrigin, Pseudocosts, SearchNode, a
 use crate::search::{
     BOUND_TOL, MAX_CONFLICT_DEPTH, MAX_NUM_ERR_BRANCHES, MAX_UNRESOLVED_NODES, TreeEnv, TreeState,
 };
-use crate::stats::SolveStatus;
 use std::sync::Arc;
 
 pub(super) enum DeductionTarget<'a> {
@@ -429,12 +428,25 @@ impl TreeState<'_, '_> {
             self.metrics.telemetry.search.unresolved_nodes_fathomed += 1;
             return false;
         }
-        self.ctrl.unresolved_nodes.push(node);
         if self.ctrl.unresolved_nodes.len() >= MAX_UNRESOLVED_NODES {
-            self.ctrl.incomplete = true;
-            self.ctrl.stop_reason = SolveStatus::Unknown;
-            return true;
+            self.fathom_unresolved_nodes();
         }
+        if self.ctrl.unresolved_nodes.len() >= MAX_UNRESOLVED_NODES {
+            let folded_dual = if node.dual_bound.is_nan() {
+                f64::NEG_INFINITY
+            } else {
+                node.dual_bound
+            };
+            self.ctrl.lost_node_min_dual = Some(
+                self.ctrl
+                    .lost_node_min_dual
+                    .map_or(folded_dual, |prev| prev.min(folded_dual)),
+            );
+            self.ctrl.overflow_unresolved_nodes =
+                self.ctrl.overflow_unresolved_nodes.saturating_add(1);
+            return false;
+        }
+        self.ctrl.unresolved_nodes.push(node);
         false
     }
 
@@ -572,24 +584,36 @@ impl TreeState<'_, '_> {
     }
 
     pub(super) fn fathom_unresolved_nodes(&mut self) {
-        if self.ctrl.unresolved_nodes.is_empty() {
-            return;
-        }
         let Some(pb) = self.inc.primal_bound() else {
             return;
         };
         let min_offset = self.inc.min_obj_offset();
-        let before = self.ctrl.unresolved_nodes.len();
-        let weight = &mut self.ctrl.pruned_tree_weight;
-        self.ctrl.unresolved_nodes.retain(|n| {
-            let pruned = pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset);
-            if pruned {
-                add_pruned_weight(weight, n.depth);
+        if !self.ctrl.unresolved_nodes.is_empty() {
+            let before = self.ctrl.unresolved_nodes.len();
+            let weight = &mut self.ctrl.pruned_tree_weight;
+            self.ctrl.unresolved_nodes.retain(|n| {
+                let pruned = pb.fathoms_min_dual_with_offset(n.dual_bound, min_offset);
+                if pruned {
+                    add_pruned_weight(weight, n.depth);
+                }
+                !pruned
+            });
+            let fathomed = (before - self.ctrl.unresolved_nodes.len()) as u64;
+            if fathomed > 0 {
+                self.record_bound_prune(crate::stats::BoundPruneSite::Other, fathomed);
+                self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
             }
-            !pruned
-        });
-        let fathomed = (before - self.ctrl.unresolved_nodes.len()) as u64;
-        if fathomed > 0 {
+        }
+        if !self.ctrl.worker_failed
+            && self.ctrl.overflow_unresolved_nodes > 0
+            && self
+                .ctrl
+                .lost_node_min_dual
+                .is_some_and(|lost_db| pb.fathoms_min_dual_with_offset(lost_db, min_offset))
+        {
+            let fathomed = self.ctrl.overflow_unresolved_nodes;
+            self.ctrl.overflow_unresolved_nodes = 0;
+            self.ctrl.lost_node_min_dual = None;
             self.record_bound_prune(crate::stats::BoundPruneSite::Other, fathomed);
             self.metrics.telemetry.search.unresolved_nodes_fathomed += fathomed;
         }
