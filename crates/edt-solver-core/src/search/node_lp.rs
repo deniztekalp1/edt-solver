@@ -296,23 +296,56 @@ pub(super) fn solve_node_lp_with_retry(
     }
 }
 
+pub(super) fn node_lp_config_for_dual_floor(base: &LpConfig, node_dual_bound: f64) -> LpConfig {
+    let mut cfg = base.clone();
+    if node_dual_bound.is_finite() {
+        cfg.safe_dual_mode = crate::lp::SafeDualPolicy::LazyCertify {
+            min_gain_floor: node_dual_bound,
+        };
+    }
+    cfg
+}
+
+pub(super) fn maybe_certify_node_lp_for_rc_fix(
+    lp_solver: &mut DualSimplexSolver,
+    lp_out: &mut NodeLpOut,
+    int_vars: &[usize],
+    inc_min_obj: Option<f64>,
+) {
+    if !lp_out.cut_free_fallback
+        && lp_out.extra_tel.is_none()
+        && let Some(inc_min) = inc_min_obj
+        && let Some(extra_sd) =
+            lp_solver.maybe_certify_for_int_rc_fix(&mut lp_out.sol, int_vars, inc_min)
+    {
+        lp_out.safe_dual_tel.merge(&extra_sd);
+    }
+}
+
 pub(super) fn solve_serial_node_lp(
     env: &TreeEnv<'_>,
     st: &mut TreeState<'_, '_>,
     node: &SearchNode,
     lp_cfg: &LpConfig,
 ) -> NodeLpOut {
-    let lp_out = solve_epoch_node_lp(
+    let node_cfg = node_lp_config_for_dual_floor(lp_cfg, node.dual_bound);
+    let mut lp_out = solve_epoch_node_lp(
         &mut st.cuts.lp_solver,
         &st.cuts.lp_epoch,
         (node.basis.as_ref(), st.cuts.root_basis.as_deref(), true),
         &mut st.buf.basis_unpack_buf,
         (&st.buf.node_lb, &st.buf.node_ub),
-        (lp_cfg, env.budget),
+        (&node_cfg, env.budget),
         (
             &mut st.metrics.profiler,
             &mut st.metrics.telemetry.lp_epochs,
         ),
+    );
+    maybe_certify_node_lp_for_rc_fix(
+        &mut st.cuts.lp_solver,
+        &mut lp_out,
+        &st.model.int_vars,
+        st.inc.min_obj(),
     );
     st.metrics.lp_iters += lp_out.iters;
     if node.branch_origin == BranchOrigin::StrongBranch {

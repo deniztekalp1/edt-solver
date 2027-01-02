@@ -14,7 +14,8 @@ use crate::search::fbbt_obj::ObjBaseline;
 use crate::search::leaf::{LeafBounds, LeafVerifyCtx};
 use crate::search::node_lp::{
     NodeLeafStep, NodeLpOutcome, clamp_cutoff_dual, classify_node_lp_status,
-    resolve_node_integral_leaf, solve_epoch_node_lp,
+    maybe_certify_node_lp_for_rc_fix, node_lp_config_for_dual_floor, resolve_node_integral_leaf,
+    solve_epoch_node_lp,
 };
 use crate::search::parallel_pool::{
     ObjPropStats, OptimalStepOutcome, RoundSnapshot, SlotInput, SlotStep, SlotStepKind,
@@ -464,6 +465,37 @@ fn propagate_worker_node_domains(
     }
 }
 
+fn solve_worker_node_lp(
+    worker: &mut ParallelWorker,
+    node: &SearchNode,
+    env: &WorkerEvalEnv<'_>,
+    profiler: &mut ComponentProfiler,
+    epoch_tel: &mut LpEpochTelemetry,
+) -> crate::search::node_lp::NodeLpOut {
+    let node_cfg = node_lp_config_for_dual_floor(env.lp_cfg, node.dual_bound);
+    let mut lp_out = solve_epoch_node_lp(
+        &mut worker.lp_solver,
+        &env.snap.model.lp_epoch,
+        (
+            node.basis.as_ref(),
+            env.snap.model.root_basis.as_deref(),
+            false,
+        ),
+        &mut worker.basis_unpack_buf,
+        (&worker.node_lb, &worker.node_ub),
+        (&node_cfg, env.snap.policy.budget),
+        (profiler, epoch_tel),
+    );
+    let inc_min = env.snap.search.primal_bound.map(PrimalBound::min_obj);
+    maybe_certify_node_lp_for_rc_fix(
+        &mut worker.lp_solver,
+        &mut lp_out,
+        &env.st.int_vars,
+        inc_min,
+    );
+    lp_out
+}
+
 fn eval_node_on_worker(
     node: SearchNode,
     worker: &mut ParallelWorker,
@@ -499,19 +531,7 @@ fn eval_node_on_worker(
         };
     profiler.record(ProfileComponent::Propagation, prop_mark);
 
-    let lp_out = solve_epoch_node_lp(
-        &mut worker.lp_solver,
-        &env.snap.model.lp_epoch,
-        (
-            node.basis.as_ref(),
-            env.snap.model.root_basis.as_deref(),
-            false,
-        ),
-        &mut worker.basis_unpack_buf,
-        (&worker.node_lb, &worker.node_ub),
-        (env.lp_cfg, env.snap.policy.budget),
-        (profiler, epoch_tel),
-    );
+    let lp_out = solve_worker_node_lp(worker, &node, env, profiler, epoch_tel);
     let meta = WorkerStepMeta {
         depth: node.depth,
         iters: lp_out.iters,

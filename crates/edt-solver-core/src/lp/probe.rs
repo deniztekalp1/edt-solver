@@ -617,10 +617,6 @@ impl DualSimplexSolver {
     fn build_probe_outcome(&mut self, status: LpStatus) -> LpProbeOutcome {
         let t_build = Timer::start();
         let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
-        let want_safe = matches!(status, LpStatus::Optimal | LpStatus::DualCutoff);
-        let min_safe_dual = want_safe
-            .then(|| self.compute_current_safe_min_dual(None))
-            .flatten();
         let min_primal_obj = match status {
             LpStatus::Optimal => self.unscaled_primal_min_obj(),
             LpStatus::Infeasible => f64::INFINITY,
@@ -629,6 +625,26 @@ impl DualSimplexSolver {
             | LpStatus::IterationLimit
             | LpStatus::TimeLimit
             | LpStatus::NumericalError => self.current_min_obj(),
+        };
+        let want_safe = matches!(status, LpStatus::Optimal | LpStatus::DualCutoff);
+        let min_safe_dual = if want_safe {
+            let safe_mode = match self.meta.config.safe_dual_mode {
+                crate::lp::SafeDualPolicy::Skip => SafeDualMode::Skip,
+                crate::lp::SafeDualPolicy::AllowRefactor
+                | crate::lp::SafeDualPolicy::RecoverBeforeRefactor => {
+                    SafeDualMode::RecoverBeforeRefactor
+                }
+                crate::lp::SafeDualPolicy::LazyCertify { min_gain_floor } => {
+                    if self.should_certify_lazy(status, min_primal_obj, min_gain_floor) {
+                        SafeDualMode::RecoverBeforeRefactor
+                    } else {
+                        SafeDualMode::Skip
+                    }
+                }
+            };
+            self.unscaled_duals_and_safe_bound_into(None, safe_mode, false)
+        } else {
+            None
         };
         let orig_sense = self.model.orig_sense();
         let sd_delta = self.meta.solve_telemetry.safe_dual_time_s - sd_before;
@@ -850,6 +866,7 @@ impl DualSimplexSolver {
         self.unscaled_duals_and_safe_bound_into(obj_override, SafeDualMode::CurrentBasis, false)
     }
 
+    #[cfg(test)]
     pub(super) fn compute_current_safe_min_dual(
         &mut self,
         obj_override: Option<&[f64]>,
@@ -861,6 +878,102 @@ impl DualSimplexSolver {
         )
     }
 
+    /// Populates `sol.safe_dual_bound` and `sol.reduced_costs` on demand when a lazily
+    /// skipped `Optimal` node LP has at least one nonbasic integer variable eligible for
+    /// local reduced-cost fixing against `inc_min_obj`.
+    ///
+    /// Returns any additional safe-dual telemetry recorded if certification ran.
+    pub fn maybe_certify_for_int_rc_fix(
+        &mut self,
+        sol: &mut LpSolution,
+        int_vars: &[usize],
+        inc_min_obj: f64,
+    ) -> Option<LpTelemetry> {
+        if sol.status != LpStatus::Optimal
+            || sol.safe_dual_bound.is_some()
+            || !inc_min_obj.is_finite()
+        {
+            return None;
+        }
+        let raw_min_obj = match self.model.orig_sense() {
+            ObjSense::Minimize => sol.obj_value,
+            ObjSense::Maximize => -sol.obj_value,
+        };
+        if !raw_min_obj.is_finite()
+            || !self.has_int_rc_fix_candidate(int_vars, raw_min_obj, inc_min_obj)
+        {
+            return None;
+        }
+        self.meta.solve_telemetry = LpTelemetry::default();
+        let min_safe_dual = self.unscaled_duals_and_safe_bound_into(
+            None,
+            SafeDualMode::RecoverBeforeRefactor,
+            true,
+        );
+        let orig_sense = self.model.orig_sense();
+        sol.safe_dual_bound =
+            min_safe_dual.map(|min_db| ExactLpDual(to_orig_obj_sense(orig_sense, min_db)));
+        sol.row_duals
+            .clone_from(&self.pricing.safe_dual_scratch.row_duals);
+        sol.reduced_costs
+            .clone_from(&self.pricing.safe_dual_scratch.rc);
+        let extra = self.meta.solve_telemetry;
+        self.meta.accum_telemetry.0.merge(&extra);
+        sol.telemetry.merge(&extra);
+        Some(extra)
+    }
+
+    fn has_int_rc_fix_candidate(
+        &self,
+        int_vars: &[usize],
+        raw_min_obj: f64,
+        inc_min_obj: f64,
+    ) -> bool {
+        let n = self.model.num_cols();
+        if self.basis.reduced_costs.len() < n || self.basis.var_status.len() < n {
+            return true;
+        }
+        let gap = (inc_min_obj - raw_min_obj).max(0.0) + 1e-4 * (1.0 + inc_min_obj.abs());
+        let col_scale = self.model.col_scale();
+        for &j in int_vars {
+            if j >= n {
+                continue;
+            }
+            let st = self.basis.var_status[j];
+            let d = self.basis.reduced_costs[j] / col_scale[j];
+            let (lb, ub) = (self.bc.cur_col_lb[j], self.bc.cur_col_ub[j]);
+            let (effective, base_fin) = match st {
+                VarStatus::AT_LOWER if d > 1e-6 => (d, lb.is_finite()),
+                VarStatus::AT_UPPER if d < -1e-6 => (-d, ub.is_finite()),
+                _ => continue,
+            };
+            if !base_fin {
+                continue;
+            }
+            let span = ub - lb;
+            if !span.is_finite() || (span >= 0.5 && effective * span > gap * 0.9) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn should_certify_lazy(&self, status: LpStatus, raw_min_obj: f64, min_gain_floor: f64) -> bool {
+        if !min_gain_floor.is_finite() || !raw_min_obj.is_finite() || status == LpStatus::DualCutoff
+        {
+            return true;
+        }
+        if raw_min_obj > min_gain_floor + 1e-7 * (1.0 + min_gain_floor.abs()) {
+            return true;
+        }
+        if let Some(cut) = self.meta.config.dual_obj_cutoff
+            && (!cut.is_finite() || raw_min_obj >= cut - 1e-6 * (1.0 + cut.abs()))
+        {
+            return true;
+        }
+        false
+    }
+
     pub(super) fn build_solution(
         &mut self,
         status: LpStatus,
@@ -870,26 +983,6 @@ impl DualSimplexSolver {
         let sd_before = self.meta.solve_telemetry.safe_dual_time_s;
         let n = self.model.num_cols();
         let primal: Vec<f64> = (0..n).map(|j| self.unscaled_col_x(j)).collect();
-        let safe_mode = if matches!(
-            status,
-            LpStatus::Optimal
-                | LpStatus::DualCutoff
-                | LpStatus::IterationLimit
-                | LpStatus::TimeLimit
-        ) {
-            match self.meta.config.safe_dual_mode {
-                crate::lp::SafeDualPolicy::Skip => SafeDualMode::Skip,
-                crate::lp::SafeDualPolicy::RecoverBeforeRefactor => {
-                    SafeDualMode::RecoverBeforeRefactor
-                }
-                crate::lp::SafeDualPolicy::AllowRefactor => SafeDualMode::AllowRefactor,
-            }
-        } else {
-            SafeDualMode::Skip
-        };
-        let min_safe_dual = self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, true);
-        let row_duals = self.pricing.safe_dual_scratch.row_duals.clone();
-        let reduced_costs = self.pricing.safe_dual_scratch.rc.clone();
         let active_obj = obj_override.unwrap_or_else(|| self.model.orig_obj());
         let min_primal_obj = match status {
             LpStatus::Optimal => {
@@ -901,6 +994,40 @@ impl DualSimplexSolver {
             | LpStatus::IterationLimit
             | LpStatus::TimeLimit
             | LpStatus::NumericalError => self.current_min_obj(),
+        };
+        let (safe_mode, need_rc) = if matches!(
+            status,
+            LpStatus::Optimal
+                | LpStatus::DualCutoff
+                | LpStatus::IterationLimit
+                | LpStatus::TimeLimit
+        ) {
+            match self.meta.config.safe_dual_mode {
+                crate::lp::SafeDualPolicy::Skip => (SafeDualMode::Skip, true),
+                crate::lp::SafeDualPolicy::RecoverBeforeRefactor => {
+                    (SafeDualMode::RecoverBeforeRefactor, true)
+                }
+                crate::lp::SafeDualPolicy::AllowRefactor => (SafeDualMode::AllowRefactor, true),
+                crate::lp::SafeDualPolicy::LazyCertify { min_gain_floor } => {
+                    if obj_override.is_some()
+                        || self.should_certify_lazy(status, min_primal_obj, min_gain_floor)
+                    {
+                        (SafeDualMode::RecoverBeforeRefactor, true)
+                    } else {
+                        (SafeDualMode::Skip, false)
+                    }
+                }
+            }
+        } else {
+            (SafeDualMode::Skip, true)
+        };
+        let min_safe_dual =
+            self.unscaled_duals_and_safe_bound_into(obj_override, safe_mode, need_rc);
+        let row_duals = self.pricing.safe_dual_scratch.row_duals.clone();
+        let reduced_costs = if need_rc {
+            self.pricing.safe_dual_scratch.rc.clone()
+        } else {
+            Vec::new()
         };
         let orig_sense = self.model.orig_sense();
         let basis = Basis {
@@ -1515,5 +1642,127 @@ mod tests {
             "expected <= 1 Certificate refactor, got {}",
             sol.telemetry.refactor_certificate
         );
+    }
+
+    fn make_lazy_certify_lp() -> LpProblem {
+        let mip = MipProblem::new(
+            "lazy_certify".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![
+                Variable {
+                    name: "x0".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 2.0,
+                },
+                Variable {
+                    name: "x1".to_string(),
+                    var_type: VarType::Continuous,
+                    lb: 0.0,
+                    ub: 10.0,
+                    obj: 5.0,
+                },
+            ],
+            vec![ConstraintRow {
+                name: "r0".to_string(),
+                sense: RowSense::Ge,
+                lhs: 4.0,
+                rhs: f64::INFINITY,
+                cols: vec![ColIdx(0), ColIdx(1)],
+                vals: vec![1.0, 1.0],
+            }],
+        );
+        LpProblem::from_mip(&mip, None, None)
+    }
+
+    #[test]
+    fn lazy_certify_skips_flat_non_cutoff_and_certifies_when_improving_or_cutoff() {
+        let lp = make_lazy_certify_lp();
+        let solve_with = |policy: crate::lp::SafeDualPolicy, cutoff: Option<f64>| {
+            let mut solver = DualSimplexSolver::new(&lp, false);
+            let cfg = LpConfig {
+                use_scaling: false,
+                safe_dual_mode: policy,
+                dual_obj_cutoff: cutoff,
+                ..LpConfig::default()
+            };
+            solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg)
+        };
+
+        let s_skip = solve_with(
+            crate::lp::SafeDualPolicy::LazyCertify {
+                min_gain_floor: 8.0,
+            },
+            None,
+        );
+        assert_eq!(s_skip.status, LpStatus::Optimal);
+        assert!(s_skip.safe_dual_bound.is_none());
+        assert_eq!(s_skip.reduced_costs.len(), 0);
+        assert_eq!(s_skip.row_duals.len(), 1);
+        assert_eq!(s_skip.telemetry.safe_dual_calls, 0);
+
+        let s_gain = solve_with(
+            crate::lp::SafeDualPolicy::LazyCertify {
+                min_gain_floor: 7.0,
+            },
+            None,
+        );
+        assert!(
+            s_gain
+                .safe_dual_bound
+                .is_some_and(|db| (db.value() - 8.0).abs() <= 1e-7)
+        );
+        assert_eq!(s_gain.reduced_costs.len(), 2);
+        assert_eq!(s_gain.telemetry.safe_dual_calls, 1);
+
+        let s_cut = solve_with(
+            crate::lp::SafeDualPolicy::LazyCertify {
+                min_gain_floor: 8.0,
+            },
+            Some(8.0),
+        );
+        assert!(
+            s_cut
+                .safe_dual_bound
+                .is_some_and(|db| (db.value() - 8.0).abs() <= 1e-7)
+        );
+    }
+
+    #[test]
+    fn lazy_certify_certifies_on_demand_for_integer_rc_fix_only() {
+        let lp = make_lazy_certify_lp();
+        let mut solver = DualSimplexSolver::new(&lp, false);
+        let cfg = LpConfig {
+            use_scaling: false,
+            safe_dual_mode: crate::lp::SafeDualPolicy::LazyCertify {
+                min_gain_floor: 8.0,
+            },
+            dual_obj_cutoff: Some(20.0),
+            ..LpConfig::default()
+        };
+        let mut sol = solver.solve_with_bounds(&lp.col_lb, &lp.col_ub, None, &cfg);
+        assert!(sol.safe_dual_bound.is_none());
+        assert_eq!(sol.telemetry.safe_dual_calls, 0);
+        assert!(
+            solver
+                .maybe_certify_for_int_rc_fix(&mut sol, &[0], 20.0)
+                .is_none()
+        );
+        assert!(
+            solver
+                .maybe_certify_for_int_rc_fix(&mut sol, &[0, 1], 100.0)
+                .is_none()
+        );
+        assert!(
+            solver
+                .maybe_certify_for_int_rc_fix(&mut sol, &[0, 1], 20.0)
+                .is_some()
+        );
+        assert!(sol.safe_dual_bound.is_some());
+        assert_eq!(sol.reduced_costs.len(), 2);
+        assert_eq!(sol.telemetry.safe_dual_calls, 1);
     }
 }
