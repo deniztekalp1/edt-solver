@@ -28,7 +28,7 @@ use crate::search::types::{SearchOutput, certified_lattice_optimal, round_min_du
 use crate::stats::{HeurCallRecord, HeurOutcome, HeurPhase, SolveStatus, TraceEvent};
 use crate::toggles::Component;
 
-const LOCAL_MIP_MAX_NNZ: usize = 2_000_000;
+const LOCAL_MIP_MAX_NNZ: usize = 4_000_000;
 
 fn dispatch_local_mip(
     env: &RootEnv<'_>,
@@ -244,7 +244,10 @@ pub(super) fn run_pre_lp_local_mip(
     int_vars: &[usize],
 ) {
     let nnz = lean_lp.row_vals.len();
-    if !pre_lp_heur_ready(env, st)
+    if !env.config.enable_heuristics
+        || !env.config.allows_submip()
+        || env.budget.is_stopped()
+        || st.root_bound_fathoms()
         || int_vars.is_empty()
         || lean_lp.num_rows == 0
         || nnz > LOCAL_MIP_MAX_NNZ
@@ -252,8 +255,8 @@ pub(super) fn run_pre_lp_local_mip(
         return;
     }
     let work_cap = (nnz as u64)
-        .saturating_mul(200)
-        .clamp(12_000_000, 200_000_000);
+        .saturating_mul(300)
+        .clamp(20_000_000, 400_000_000);
     let (max_effort, stall_effort) =
         pre_lp_local_mip_efforts(lean_lp.num_rows, int_vars.len(), nnz);
     let cfg = LocalMipConfig {
@@ -261,7 +264,7 @@ pub(super) fn run_pre_lp_local_mip(
         stall_effort,
         budget: env.budget.sub_budget_with_work(f64::INFINITY, work_cap),
         seed: env.config.seed.wrapping_add(647),
-        cutoff_min_obj: None,
+        cutoff_min_obj: st.inc.min_obj(),
     };
     dispatch_local_mip(env, st, lean_lp, None, None, cfg, None);
 }
@@ -930,5 +933,151 @@ mod tests {
         assert!(!should_run_inter_round(4, 0, 100_000));
         assert!(should_run_inter_round(7, 0, 100_000));
         assert!(!should_run_inter_round(0, INTER_ROUND_WORK_FLOOR, 100_000));
+    }
+
+    #[test]
+    fn local_mip_4m_nnz_effort_scaling_is_bounded_and_overflow_free() {
+        assert_eq!(LOCAL_MIP_MAX_NNZ, 4_000_000);
+        let (pre_max, pre_stall) = pre_lp_local_mip_efforts(50_000, 10_000, LOCAL_MIP_MAX_NNZ);
+        assert!(pre_max > 0 && pre_stall > 0 && pre_stall <= pre_max);
+        let (post_max_inc, post_stall_inc) =
+            post_lp_local_mip_efforts(50_000, 10_000, LOCAL_MIP_MAX_NNZ, true);
+        assert!(post_max_inc > 0 && post_stall_inc > 0 && post_stall_inc <= post_max_inc);
+        let (post_max_no, post_stall_no) =
+            post_lp_local_mip_efforts(50_000, 10_000, LOCAL_MIP_MAX_NNZ, false);
+        assert!(post_max_no > 0 && post_stall_no > 0 && post_stall_no <= post_max_no);
+    }
+
+    fn make_pre_lp_cutoff_fixture() -> (MipProblem, PresolveMap) {
+        use crate::index::ColIdx;
+        use crate::problem::{ConstraintRow, ObjSense, RowSense, VarType, Variable};
+
+        let bin = |name: &str, obj: f64| Variable {
+            name: name.to_string(),
+            var_type: VarType::Binary,
+            lb: 0.0,
+            ub: 1.0,
+            obj,
+        };
+        let prob = MipProblem::new(
+            "pre_lp_ungate_cutoff".to_string(),
+            "obj".to_string(),
+            ObjSense::Minimize,
+            0.0,
+            vec![bin("x0", -1.0), bin("x1", -2.0), bin("x2", -2.0)],
+            vec![
+                ConstraintRow {
+                    name: "r0".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(1)],
+                    vals: vec![1.0, 1.0],
+                },
+                ConstraintRow {
+                    name: "r1".to_string(),
+                    sense: RowSense::Le,
+                    lhs: f64::NEG_INFINITY,
+                    rhs: 1.0,
+                    cols: vec![ColIdx(0), ColIdx(2)],
+                    vals: vec![1.0, 1.0],
+                },
+            ],
+        );
+        let map = PresolveMap {
+            orig_num_vars: 3,
+            reduced_to_orig: vec![0, 1, 2],
+            fixed_values: vec![None; 3],
+            postsolve_ops: Vec::new(),
+        };
+        (prob, map)
+    }
+
+    #[test]
+    fn pre_lp_local_mip_improves_existing_incumbent_and_skips_when_fathomed() {
+        use crate::budget::Budget;
+        use crate::lp::LpMethod;
+        use crate::search::root::{RootCutDualState, RootModel};
+        use crate::search::telemetry::SearchMetrics;
+        use crate::search::types::{SearchConfig, SearchRole, SearchVerbosity};
+        use crate::toggles::SolverToggles;
+        use crate::trace_log::TraceLog;
+
+        let (prob, map) = make_pre_lp_cutoff_fixture();
+        let lean_lp = LpProblem::from_mip(&prob, None, None);
+        let cfg = SearchConfig {
+            time_limit_s: f64::INFINITY,
+            seed: 42,
+            threads: 1,
+            verbosity: SearchVerbosity::Quiet,
+            enable_strong_branching: true,
+            enable_heuristics: true,
+            max_nodes: None,
+            role: SearchRole::TopLevel,
+            toggles: SolverToggles::default(),
+            lp_method: LpMethod::Auto,
+            lp_dualize: crate::lp::DualizePolicy::Auto,
+            initial_primal_cutoff: None,
+            capture: crate::replay::SnapshotCaptureConfig::default(),
+        };
+        let env = RootEnv {
+            orig_problem: &prob,
+            config: &cfg,
+            debug_sol: None,
+            budget: Budget::unbounded(),
+            obj_is_integral: true,
+            obj_lattice: None,
+        };
+        let mut trace = TraceLog::default();
+        let mut st = RootState::from_parts(
+            &env,
+            RootModel {
+                reduced: prob.clone(),
+                map,
+                init_conflicts: Vec::new(),
+            },
+            IncumbentTracker::default(),
+            SearchMetrics::start(),
+            &mut trace,
+            (f64::NEG_INFINITY, None, RootCutDualState::new(false, None)),
+        );
+        let int_vars = vec![0, 1, 2];
+
+        assert!(st.inc.try_accept(
+            &prob,
+            vec![1.0, 0.0, 0.0],
+            NodeId(0),
+            "root_pre_lp:feas_jump",
+            env.budget,
+            st.trace,
+        ));
+        assert_eq!(st.inc.orig_obj(), Some(-1.0));
+
+        run_pre_lp_local_mip(&env, &mut st, &lean_lp, &int_vars);
+        let lmip_calls = |s: &RootState<'_, '_>| {
+            s.metrics
+                .telemetry
+                .heuristics
+                .get(Component::LocalMip.as_str())
+                .map(|h| h.calls)
+        };
+        assert_eq!(lmip_calls(&st), Some(1));
+        assert!(
+            st.metrics
+                .telemetry
+                .heur_calls
+                .iter()
+                .any(|c| c.component == Component::LocalMip.as_str()
+                    && c.phase == HeurPhase::PreLp)
+        );
+        assert_eq!(st.inc.orig_obj(), Some(-4.0));
+        assert!(st.trace.events().iter().any(|ev| matches!(
+            ev,
+            TraceEvent::Incumbent { source: Some(s), .. } if s == "root_pre_lp:local_mip"
+        )));
+
+        st.dual.min_dual = -4.0;
+        run_pre_lp_local_mip(&env, &mut st, &lean_lp, &int_vars);
+        assert_eq!(lmip_calls(&st), Some(1));
     }
 }
