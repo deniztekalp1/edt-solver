@@ -877,7 +877,7 @@ struct BoundedDfs<'a> {
     mark: &'a mut [u32],
     stamp: u32,
     limit: usize,
-    stack: &'a mut Vec<(usize, usize)>,
+    stack: &'a mut Vec<(usize, usize, usize)>,
     order: &'a mut Vec<usize>,
     sinks: &'a mut Vec<usize>,
     work: &'a mut [f64],
@@ -898,73 +898,115 @@ impl<'a> BoundedDfs<'a> {
 
     fn reach_csr(&mut self, start_node: usize, starts: &[usize], targets: &[u32]) -> bool {
         self.mark[start_node] = self.stamp;
-        let s0 = starts[start_node];
-        if s0 == starts[start_node + 1] {
+        let (s0, e0) = (starts[start_node], starts[start_node + 1]);
+        let mut visited = self.order.len() + self.sinks.len() + 1;
+        if s0 == e0 {
             self.sinks.push(start_node);
-            return self.order.len() + self.sinks.len() <= self.limit;
+            return visited <= self.limit;
+        }
+        if visited > self.limit {
+            return false;
         }
         self.stack.clear();
-        self.stack.push((start_node, s0));
-        while let Some((node, edge_pos)) = self.stack.last_mut() {
-            let cur = *node;
-            if *edge_pos < starts[cur + 1] {
-                let next = targets[*edge_pos] as usize;
-                *edge_pos += 1;
+        let (mut cur, mut pos, mut end) = (start_node, s0, e0);
+        loop {
+            let mut descended = false;
+            while pos < end {
+                let next = targets[pos] as usize;
+                pos += 1;
                 if self.mark[next] != self.stamp {
                     self.mark[next] = self.stamp;
                     self.work[next] = 0.0;
-                    let ns = starts[next];
-                    if ns == starts[next + 1] {
+                    visited += 1;
+                    let (ns, ne) = (starts[next], starts[next + 1]);
+                    if ns == ne {
                         self.sinks.push(next);
+                        if visited > self.limit {
+                            self.stack.clear();
+                            return false;
+                        }
                     } else {
-                        self.stack.push((next, ns));
-                    }
-                    if self.order.len() + self.sinks.len() + self.stack.len() > self.limit {
-                        self.stack.clear();
-                        return false;
+                        if visited > self.limit {
+                            self.stack.clear();
+                            return false;
+                        }
+                        self.stack.push((cur, pos, end));
+                        cur = next;
+                        pos = ns;
+                        end = ne;
+                        descended = true;
+                        break;
                     }
                 }
-            } else {
+            }
+            if !descended {
                 self.order.push(cur);
-                self.stack.pop();
+                if let Some((p_cur, p_pos, p_end)) = self.stack.pop() {
+                    cur = p_cur;
+                    pos = p_pos;
+                    end = p_end;
+                } else {
+                    return true;
+                }
             }
         }
-        true
     }
 
     fn reach_arena(&mut self, start_node: usize, adj: &SparseLists) -> bool {
         self.mark[start_node] = self.stamp;
-        if adj.is_list_empty(start_node) {
+        let (s0, e0) = adj.list_range(start_node);
+        let mut visited = self.order.len() + self.sinks.len() + 1;
+        if s0 == e0 {
             self.sinks.push(start_node);
-            return self.order.len() + self.sinks.len() <= self.limit;
+            return visited <= self.limit;
         }
+        if visited > self.limit {
+            return false;
+        }
+        let indices = adj.raw_indices();
         self.stack.clear();
-        self.stack.push((start_node, 0));
-        while let Some((node, edge_pos)) = self.stack.last_mut() {
-            let cur = *node;
-            let indices = adj.indices_slice(cur);
-            if *edge_pos < indices.len() {
-                let next = indices[*edge_pos] as usize;
-                *edge_pos += 1;
+        let (mut cur, mut pos, mut end) = (start_node, s0, e0);
+        loop {
+            let mut descended = false;
+            while pos < end {
+                let next = indices[pos] as usize;
+                pos += 1;
                 if self.mark[next] != self.stamp {
                     self.mark[next] = self.stamp;
                     self.work[next] = 0.0;
-                    if adj.is_list_empty(next) {
+                    visited += 1;
+                    let (ns, ne) = adj.list_range(next);
+                    if ns == ne {
                         self.sinks.push(next);
+                        if visited > self.limit {
+                            self.stack.clear();
+                            return false;
+                        }
                     } else {
-                        self.stack.push((next, 0));
-                    }
-                    if self.order.len() + self.sinks.len() + self.stack.len() > self.limit {
-                        self.stack.clear();
-                        return false;
+                        if visited > self.limit {
+                            self.stack.clear();
+                            return false;
+                        }
+                        self.stack.push((cur, pos, end));
+                        cur = next;
+                        pos = ns;
+                        end = ne;
+                        descended = true;
+                        break;
                     }
                 }
-            } else {
+            }
+            if !descended {
                 self.order.push(cur);
-                self.stack.pop();
+                if let Some((p_cur, p_pos, p_end)) = self.stack.pop() {
+                    cur = p_cur;
+                    pos = p_pos;
+                    end = p_end;
+                } else {
+                    return true;
+                }
             }
         }
-        true
     }
 }
 
